@@ -2,6 +2,7 @@ node_modules/
 dist/
 dist-test/
 dist-cf/
+.cloudflare/
 build/
 data/
 *.sqlite

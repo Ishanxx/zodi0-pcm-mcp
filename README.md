@@ -162,8 +162,8 @@ cf deploy
 ```
 
 Then set `PCM_ADMIN_PASSWORD` as a Worker secret (never commit it):
-- In the Cloudflare Dashboard: **Workers & Pages → `zyrog2i-pcm` → Settings → Variables and Secrets → Add secret** (`PCM_ADMIN_PASSWORD`).
-- Or via CLI: `npx wrangler secret put PCM_ADMIN_PASSWORD --name zyrog2i-pcm`.
+- In the Cloudflare Dashboard: **Workers & Pages → `zyrog2i-pcm-deployment-mcp` → Settings → Variables and Secrets → Add secret** (`PCM_ADMIN_PASSWORD`).
+- Or via CLI: `npx wrangler secret put PCM_ADMIN_PASSWORD --name zyrog2i-pcm-deployment-mcp`.
 
 > **Note:** Local filesystem snapshot export (`pcm_snapshot_export`) is unavailable on Cloudflare Workers; use `pcm_context_bundle_get` with `include_all_project_entities: true` for portable full-project audits.
 

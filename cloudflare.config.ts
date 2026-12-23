@@ -1,4 +1,5 @@
 import { bindings, defineConfig, exports } from 'cf/config';
+import * as entrypoint from './dist-cf/worker.js' with { type: 'cf-worker' };
 
 /**
  * Cloudflare CLI (`cf`) configuration for ZyroG²i PCM Deployment MCP.
@@ -11,17 +12,17 @@ import { bindings, defineConfig, exports } from 'cf/config';
  *   npm run build:cloudflare
  *
  * Deploy:
- *   cf deploy
+ *   npx cf deploy
  *
  * Set secrets (never commit secret values):
- *   npx wrangler secret put PCM_ADMIN_PASSWORD --name zyrog2i-pcm
- *   (or add PCM_ADMIN_PASSWORD in Cloudflare Dashboard -> Workers -> zyrog2i-pcm -> Settings -> Variables and Secrets)
+ *   npx wrangler secret put PCM_ADMIN_PASSWORD --name zyrog2i-pcm-deployment-mcp
+ *   (or add PCM_ADMIN_PASSWORD in Cloudflare Dashboard -> Workers -> zyrog2i-pcm-deployment-mcp -> Settings -> Variables and Secrets)
  */
 export default defineConfig({
   accountId: '61aa5f975e84909d5db1aa18fbb48bc6',
   worker: {
-    name: 'zyrog2i-pcm',
-    entrypoint: './dist-cf/worker.js',
+    name: 'zyrog2i-pcm-deployment-mcp',
+    entrypoint,
     compatibilityDate: '2026-12-23',
     compatibilityFlags: ['nodejs_compat'],
     observability: {
@@ -36,10 +37,10 @@ export default defineConfig({
     },
     env: {
       PCM_DO: bindings.durableObject({
-        worker: 'zyrog2i-pcm',
+        worker: 'zyrog2i-pcm-deployment-mcp',
         exportName: 'PcmDurableObject',
       }),
-      PCM_PUBLIC_URL: bindings.text('https://zyrog2i-pcm.task-maxer-pcm.workers.dev'),
+      PCM_PUBLIC_URL: bindings.text('https://zyrog2i-pcm-deployment-mcp.task-maxer-pcm.workers.dev'),
       PCM_TOOL_PROFILE: bindings.text('standard'),
       PCM_NAMESPACE: bindings.text('default'),
       PCM_ADMIN_EMAIL: bindings.text('ishan.husain.07@gmail.com'),
