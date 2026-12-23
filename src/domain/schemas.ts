@@ -1,11 +1,7 @@
-import * as crypto from 'crypto';
-import * as fs from 'fs';
-import * as path from 'path';
-import { PcmError } from './errors';
-
-// ============================================================================
-// Common Constants & Enums
-// ============================================================================
+import * as crypto from 'node:crypto';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { PcmError } from './errors.js';
 
 export const MAX_TEXT_LENGTH = 16384;
 export const MAX_SHORT_TEXT_LENGTH = 512;
@@ -100,20 +96,11 @@ export const CAPABILITY_OBSERVATION_KINDS = [
 ] as const;
 export type CapabilityObservationKind = (typeof CAPABILITY_OBSERVATION_KINDS)[number];
 
-export const ARTIFACT_VERIFICATION_VALUES = [
-  'unverified',
-  'pending',
-  'verified',
-  'failed',
-] as const;
+export const ARTIFACT_VERIFICATION_VALUES = ['unverified', 'pending', 'verified', 'failed'] as const;
 export type ArtifactVerificationStatus = (typeof ARTIFACT_VERIFICATION_VALUES)[number];
 
 export const RECEIPT_OUTCOME_VALUES = ['success', 'failure', 'noop'] as const;
 export type ReceiptOutcome = (typeof RECEIPT_OUTCOME_VALUES)[number];
-
-// ============================================================================
-// Entity Interfaces
-// ============================================================================
 
 export interface ProvenanceInfo {
   source?: string;
@@ -341,6 +328,9 @@ export interface KnowledgeNavigationRecord {
 // Security & Validation Utilities
 // ============================================================================
 
+const SECRET_KEY_RE =
+  /^(password|passwd|secret|api_key|apikey|access_token|refresh_token|id_token|session_token|auth_token|private_key|client_secret|signing_key|authorization|cookie|credential|jwt)$/i;
+
 const SECRET_PATTERNS: RegExp[] = [
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i,
   /\bsk-[a-zA-Z0-9]{20,}\b/,
@@ -350,15 +340,15 @@ const SECRET_PATTERNS: RegExp[] = [
   /\bAKIA[0-9A-Z]{16}\b/,
   /\bAIza[0-9A-Za-z_-]{35}\b/,
   /\bxox[baprs]-[0-9a-zA-Z-]{10,}\b/,
-  /\b(?:password|passwd|secret|api_key|apikey|access_token|private_key|client_secret)\s*[:=]\s*['"]?[^\s'"]{6,}/i,
+  /\bpcm_live_[a-zA-Z0-9_-]{16,}\b/,
+  /\beyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}\b/,
+  /\b(?:password|passwd|secret|api_key|apikey|access_token|refresh_token|id_token|session_token|private_key|client_secret|signing_key)\s*[:=]\s*['"]?[^\s'"]{6,}/i,
   /\bBearer\s+[a-zA-Z0-9._-]{20,}\b/i,
 ];
 
 export function containsSecret(text: string): boolean {
   for (const pattern of SECRET_PATTERNS) {
-    if (pattern.test(text)) {
-      return true;
-    }
+    if (pattern.test(text)) return true;
   }
   return false;
 }
@@ -378,7 +368,7 @@ export function assertNoSecrets(value: unknown, fieldName: string): void {
     }
   } else if (value && typeof value === 'object') {
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (/^(password|passwd|secret|api_key|apikey|access_token|private_key|client_secret|auth_token)$/i.test(k)) {
+      if (SECRET_KEY_RE.test(k)) {
         throw new PcmError(
           'INVALID_INPUT',
           `Rejected secret key "${k}" in "${fieldName}". PCM must never store credentials/secrets.`,
@@ -404,35 +394,29 @@ export function redactSecrets<T>(value: T): T {
   if (value && typeof value === 'object') {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (/^(password|passwd|secret|api_key|apikey|access_token|private_key|client_secret|auth_token)$/i.test(k)) {
-        out[k] = '[REDACTED_SECRET]';
-      } else {
-        out[k] = redactSecrets(v);
-      }
+      out[k] = SECRET_KEY_RE.test(k) ? '[REDACTED_SECRET]' : redactSecrets(v);
     }
     return out as unknown as T;
   }
   return value;
 }
 
+export function escapeLikePattern(raw: string): string {
+  return raw.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
 export function assertNoCallerNamespaceSpoofing(
   input: unknown,
   configuredNamespace: string
 ): void {
-  if (!input || typeof input !== 'object') {
-    return;
-  }
+  if (!input || typeof input !== 'object') return;
   const obj = input as Record<string, unknown>;
   for (const key of ['namespace', 'namespace_id', 'target_namespace', 'ns']) {
     if (key in obj && obj[key] !== undefined) {
       throw new PcmError(
         'NAMESPACE_MISMATCH',
-        `Caller-supplied "${key}" is forbidden; namespace authority is strictly bound by server configuration ("${configuredNamespace}").`,
-        {
-          forbidden_field: key,
-          supplied_value: obj[key],
-          configured_namespace: configuredNamespace,
-        }
+        `Caller-supplied "${key}" is forbidden; namespace authority is strictly bound by server authentication ("${configuredNamespace}").`,
+        { forbidden_field: key }
       );
     }
   }
@@ -454,11 +438,11 @@ export function assertNonEmptyString(
     throw new PcmError('INVALID_INPUT', `Field "${field}" must be a non-empty string`, { field });
   }
   if (val.length > maxLen) {
-    throw new PcmError(
-      'INVALID_INPUT',
-      `Field "${field}" exceeds maximum length of ${maxLen} characters`,
-      { field, maxLen, actualLen: val.length }
-    );
+    throw new PcmError('INVALID_INPUT', `Field "${field}" exceeds maximum length of ${maxLen}`, {
+      field,
+      maxLen,
+      actualLen: val.length,
+    });
   }
   if (val.includes('\0')) {
     throw new PcmError('INVALID_INPUT', `Field "${field}" contains forbidden null byte`, { field });
@@ -471,20 +455,16 @@ export function assertOptionalString(
   field: string,
   maxLen: number = MAX_TEXT_LENGTH
 ): string | null {
-  if (val === undefined || val === null) {
-    return null;
-  }
+  if (val === undefined || val === null) return null;
   if (typeof val !== 'string') {
-    throw new PcmError('INVALID_INPUT', `Field "${field}" must be a string when provided`, {
-      field,
-    });
+    throw new PcmError('INVALID_INPUT', `Field "${field}" must be a string when provided`, { field });
   }
   if (val.length > maxLen) {
-    throw new PcmError(
-      'INVALID_INPUT',
-      `Field "${field}" exceeds maximum length of ${maxLen} characters`,
-      { field, maxLen, actualLen: val.length }
-    );
+    throw new PcmError('INVALID_INPUT', `Field "${field}" exceeds maximum length of ${maxLen}`, {
+      field,
+      maxLen,
+      actualLen: val.length,
+    });
   }
   if (val.includes('\0')) {
     throw new PcmError('INVALID_INPUT', `Field "${field}" contains forbidden null byte`, { field });
@@ -498,11 +478,10 @@ export function assertEnum<T extends string>(
   field: string
 ): T {
   if (typeof val !== 'string' || !allowed.includes(val as T)) {
-    throw new PcmError(
-      'INVALID_INPUT',
-      `Field "${field}" must be one of: ${allowed.join(', ')}`,
-      { field, allowed, received: val }
-    );
+    throw new PcmError('INVALID_INPUT', `Field "${field}" must be one of: ${allowed.join(', ')}`, {
+      field,
+      allowed,
+    });
   }
   return val as T;
 }
@@ -512,21 +491,19 @@ export function assertExpectedVersion(val: unknown, field = 'expected_version'):
     throw new PcmError(
       'INVALID_INPUT',
       `Field "${field}" is required and must be a non-negative integer`,
-      { field, received: val }
+      { field }
     );
   }
   return val;
 }
 
 export function assertUnitInterval(val: unknown, field: string): number | null {
-  if (val === undefined || val === null) {
-    return null;
-  }
+  if (val === undefined || val === null) return null;
   if (typeof val !== 'number' || !Number.isFinite(val) || val < 0 || val > 1) {
     throw new PcmError(
       'INVALID_INPUT',
       `Field "${field}" must be a finite number between 0.0 and 1.0 inclusive`,
-      { field, received: val }
+      { field }
     );
   }
   return val;
@@ -538,26 +515,20 @@ export function assertStringArray(
   maxItems: number = MAX_ARRAY_ITEMS,
   maxItemLen: number = MAX_SHORT_TEXT_LENGTH
 ): string[] {
-  if (val === undefined || val === null) {
-    return [];
-  }
+  if (val === undefined || val === null) return [];
   if (!Array.isArray(val)) {
     throw new PcmError('INVALID_INPUT', `Field "${field}" must be an array of strings`, { field });
   }
   if (val.length > maxItems) {
-    throw new PcmError(
-      'INVALID_INPUT',
-      `Field "${field}" exceeds maximum array length of ${maxItems}`,
-      { field, maxItems, actualItems: val.length }
-    );
+    throw new PcmError('INVALID_INPUT', `Field "${field}" exceeds maximum array length of ${maxItems}`, {
+      field,
+      maxItems,
+    });
   }
   return val.map((item, idx) => assertNonEmptyString(item, `${field}[${idx}]`, maxItemLen));
 }
 
-export function validatePagination(input: Record<string, unknown>): {
-  limit: number;
-  offset: number;
-} {
+export function validatePagination(input: Record<string, unknown>): { limit: number; offset: number } {
   let limit = DEFAULT_PAGE_LIMIT;
   let offset = 0;
 
@@ -568,11 +539,9 @@ export function validatePagination(input: Record<string, unknown>): {
       input.limit < 1 ||
       input.limit > MAX_PAGE_LIMIT
     ) {
-      throw new PcmError(
-        'INVALID_INPUT',
-        `Pagination "limit" must be an integer between 1 and ${MAX_PAGE_LIMIT}`,
-        { field: 'limit', received: input.limit }
-      );
+      throw new PcmError('INVALID_INPUT', `Pagination "limit" must be 1..${MAX_PAGE_LIMIT}`, {
+        field: 'limit',
+      });
     }
     limit = input.limit;
   }
@@ -581,7 +550,6 @@ export function validatePagination(input: Record<string, unknown>): {
     if (typeof input.offset !== 'number' || !Number.isInteger(input.offset) || input.offset < 0) {
       throw new PcmError('INVALID_INPUT', 'Pagination "offset" must be a non-negative integer', {
         field: 'offset',
-        received: input.offset,
       });
     }
     offset = input.offset;
@@ -590,34 +558,13 @@ export function validatePagination(input: Record<string, unknown>): {
   return { limit, offset };
 }
 
-// ============================================================================
-// Task Status Transition Validation
-// ============================================================================
-
 const ALLOWED_TASK_STATUS_TRANSITIONS: Record<TaskStatus, readonly TaskStatus[]> = {
   draft: ['draft', 'ready', 'active', 'needs_user', 'blocked', 'archived'],
   ready: ['ready', 'draft', 'active', 'blocked', 'needs_user', 'archived'],
-  active: [
-    'active',
-    'ready',
-    'blocked',
-    'needs_user',
-    'needs_verification',
-    'completed',
-    'failed',
-    'archived',
-  ],
+  active: ['active', 'ready', 'blocked', 'needs_user', 'needs_verification', 'completed', 'failed', 'archived'],
   blocked: ['blocked', 'ready', 'active', 'needs_user', 'failed', 'archived'],
   needs_user: ['needs_user', 'draft', 'ready', 'active', 'blocked', 'failed', 'archived'],
-  needs_verification: [
-    'needs_verification',
-    'active',
-    'blocked',
-    'needs_user',
-    'completed',
-    'failed',
-    'archived',
-  ],
+  needs_verification: ['needs_verification', 'active', 'blocked', 'needs_user', 'completed', 'failed', 'archived'],
   completed: ['completed', 'needs_verification', 'active', 'archived'],
   failed: ['failed', 'draft', 'ready', 'active', 'archived'],
   archived: ['archived'],
@@ -653,10 +600,7 @@ export function validateTaskStatusTransition(
       throw new PcmError(
         'INVALID_STATE_TRANSITION',
         `Cannot transition task to "completed": ${unmetMandatory.length} mandatory acceptance criteria are unmet`,
-        {
-          to: toStatus,
-          unmet_criteria_ids: unmetMandatory.map((c) => c.id),
-        }
+        { to: toStatus, unmet_criteria_ids: unmetMandatory.map((c) => c.id) }
       );
     }
 
@@ -665,18 +609,11 @@ export function validateTaskStatusTransition(
       throw new PcmError(
         'INVALID_STATE_TRANSITION',
         `Cannot transition task to "completed": ${unresolvedBlockers.length} blocker(s) remain unresolved`,
-        {
-          to: toStatus,
-          unresolved_blocker_ids: unresolvedBlockers.map((b) => b.id),
-        }
+        { to: toStatus, unresolved_blocker_ids: unresolvedBlockers.map((b) => b.id) }
       );
     }
   }
 }
-
-// ============================================================================
-// Artifact Path Validation (Reject traversal, absolute paths, symlink escapes)
-// ============================================================================
 
 export function validateArtifactReference(
   ref: string,
@@ -688,27 +625,30 @@ export function validateArtifactReference(
     MAX_POINTER_TEXT_LENGTH
   ).trim();
 
-  // Check if external URI (only safe non-local reference schemes allowed as passive external reference, never fetched)
+  if (/[\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new PcmError('PATH_NOT_ALLOWED', 'Control characters are forbidden in artifact reference');
+  }
+
+  // Passive external URI schemes (never fetched server-side)
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
     if (/^file:\/\//i.test(trimmed)) {
       throw new PcmError(
         'PATH_NOT_ALLOWED',
-        'file:// URIs are not permitted; use a relative path inside the configured artifact root',
-        { reference: trimmed }
+        'file:// URIs are not permitted; use a relative path inside the configured artifact root'
       );
     }
-    if (/^https?:\/\//i.test(trimmed) || /^urn:/i.test(trimmed) || /^s3:\/\//i.test(trimmed)) {
-      // Check for embedded traversal tricks
+    if (/^(?:https?:\/\/|s3:\/\/)/i.test(trimmed)) {
+      if (/%2e%2e/i.test(trimmed) || /(?:^|\/)\.\.(?:\/|$)/.test(trimmed)) {
+        throw new PcmError('PATH_NOT_ALLOWED', 'Traversal sequences are forbidden in external URI');
+      }
       return { normalizedRef: trimmed, isExternalUri: true };
     }
-    throw new PcmError(
-      'PATH_NOT_ALLOWED',
-      `Unsupported URI scheme in artifact reference: "${trimmed}"`,
-      { reference: trimmed }
-    );
+    throw new PcmError('PATH_NOT_ALLOWED', 'Unsupported URI scheme in artifact reference');
+  }
+  if (/^urn:/i.test(trimmed)) {
+    return { normalizedRef: trimmed, isExternalUri: true };
   }
 
-  // Reject Windows drive letters or leading slashes or backslashes
   if (
     path.isAbsolute(trimmed) ||
     trimmed.startsWith('/') ||
@@ -716,88 +656,49 @@ export function validateArtifactReference(
     /^[a-zA-Z]:/.test(trimmed) ||
     trimmed.includes('\\')
   ) {
-    throw new PcmError(
-      'PATH_NOT_ALLOWED',
-      `Artifact path must be a relative POSIX path inside PCM_ARTIFACT_ROOT: "${trimmed}"`,
-      { reference: trimmed }
-    );
+    throw new PcmError('PATH_NOT_ALLOWED', 'Artifact path must be a relative POSIX path inside PCM_ARTIFACT_ROOT');
   }
 
-  // Split path segments and reject '..' or '.' segments
   const rawSegments = trimmed.split('/');
   for (const seg of rawSegments) {
     if (seg === '..' || seg === '.' || seg.length === 0) {
-      throw new PcmError(
-        'PATH_NOT_ALLOWED',
-        `Path traversal or empty segment is forbidden in artifact reference: "${trimmed}"`,
-        { reference: trimmed }
-      );
+      throw new PcmError('PATH_NOT_ALLOWED', 'Path traversal or empty segment is forbidden in artifact reference');
     }
   }
 
   const resolvedRoot = path.resolve(artifactRoot);
-  fs.mkdirSync(resolvedRoot, { recursive: true });
-  const realRoot = fs.realpathSync(resolvedRoot);
-
   const candidateAbs = path.resolve(resolvedRoot, trimmed);
   if (candidateAbs !== resolvedRoot && !candidateAbs.startsWith(resolvedRoot + path.sep)) {
-    throw new PcmError(
-      'PATH_NOT_ALLOWED',
-      `Resolved artifact path escapes PCM_ARTIFACT_ROOT: "${trimmed}"`,
-      { reference: trimmed }
-    );
+    throw new PcmError('PATH_NOT_ALLOWED', 'Resolved artifact path escapes PCM_ARTIFACT_ROOT');
   }
 
-  // Walk each existing prefix component to detect symlink escapes
-  let currentPath = resolvedRoot;
-  for (const seg of rawSegments) {
-    currentPath = path.join(currentPath, seg);
-    if (fs.existsSync(currentPath)) {
-      const stat = fs.lstatSync(currentPath);
-      if (stat.isSymbolicLink()) {
+  // Walk existing prefix components without side-effect mkdirSync; never disclose real target paths outside root.
+  if (fs.existsSync(resolvedRoot)) {
+    const realRoot = fs.realpathSync(resolvedRoot);
+    let currentPath = resolvedRoot;
+    for (const seg of rawSegments) {
+      currentPath = path.join(currentPath, seg);
+      let lstat: fs.Stats | null = null;
+      try {
+        lstat = fs.lstatSync(currentPath);
+      } catch {
+        break; // Not-yet-created path beneath valid directory is allowed.
+      }
+      if (lstat.isSymbolicLink()) {
         let realTarget: string;
         try {
           realTarget = fs.realpathSync(currentPath);
         } catch {
-          throw new PcmError(
-            'PATH_NOT_ALLOWED',
-            `Broken or unresolvable symlink in artifact path: "${trimmed}"`,
-            { reference: trimmed }
-          );
+          throw new PcmError('PATH_NOT_ALLOWED', 'Broken or dangling symlink is forbidden in artifact path');
         }
         if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) {
-          throw new PcmError(
-            'PATH_NOT_ALLOWED',
-            `Symlink in artifact path points outside PCM_ARTIFACT_ROOT: "${trimmed}"`,
-            { reference: trimmed, symlink_target: realTarget }
-          );
+          throw new PcmError('PATH_NOT_ALLOWED', 'Symlink in artifact path points outside PCM_ARTIFACT_ROOT');
         }
       } else {
         const realCurrent = fs.realpathSync(currentPath);
         if (realCurrent !== realRoot && !realCurrent.startsWith(realRoot + path.sep)) {
-          throw new PcmError(
-            'PATH_NOT_ALLOWED',
-            `Real path escapes PCM_ARTIFACT_ROOT: "${trimmed}"`,
-            { reference: trimmed }
-          );
+          throw new PcmError('PATH_NOT_ALLOWED', 'Real path escapes PCM_ARTIFACT_ROOT');
         }
-      }
-    } else {
-      // Also check lstatSync in case of dangling symlink where existsSync returns false!
-      try {
-        const lstat = fs.lstatSync(currentPath);
-        if (lstat.isSymbolicLink()) {
-          throw new PcmError(
-            'PATH_NOT_ALLOWED',
-            `Dangling symlink is forbidden in artifact path: "${trimmed}"`,
-            { reference: trimmed }
-          );
-        }
-      } catch (err) {
-        if (err instanceof PcmError) {
-          throw err;
-        }
-        // ENOENT is fine for not-yet-created file inside valid directory
       }
     }
   }
@@ -805,18 +706,9 @@ export function validateArtifactReference(
   return { normalizedRef: rawSegments.join('/'), isExternalUri: false };
 }
 
-// ============================================================================
-// Deterministic Canonical JSON & Hashing for Idempotency
-// ============================================================================
-
 export function canonicalizeJson(value: unknown): string {
-  if (value === null || value === undefined) {
-    return 'null';
-  }
-  if (typeof value === 'boolean' || typeof value === 'number') {
-    return JSON.stringify(value);
-  }
-  if (typeof value === 'string') {
+  if (value === null || value === undefined) return 'null';
+  if (typeof value === 'boolean' || typeof value === 'number' || typeof value === 'string') {
     return JSON.stringify(value);
   }
   if (Array.isArray(value)) {
@@ -827,8 +719,7 @@ export function canonicalizeJson(value: unknown): string {
     const keys = Object.keys(obj)
       .filter((k) => obj[k] !== undefined)
       .sort();
-    const pairs = keys.map((k) => `${JSON.stringify(k)}:${canonicalizeJson(obj[k])}`);
-    return '{' + pairs.join(',') + '}';
+    return '{' + keys.map((k) => `${JSON.stringify(k)}:${canonicalizeJson(obj[k])}`).join(',') + '}';
   }
   return JSON.stringify(String(value));
 }
@@ -836,9 +727,7 @@ export function canonicalizeJson(value: unknown): string {
 export function computePayloadHash(operation: string, payload: Record<string, unknown>): string {
   const copy: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(payload)) {
-    if (k === 'idempotency_key' || k === 'correlation_id' || k === '_test_force_fail_after_mutation') {
-      continue;
-    }
+    if (k === 'idempotency_key' || k === 'correlation_id') continue;
     copy[k] = v;
   }
   const canonical = canonicalizeJson({ operation, payload: copy });

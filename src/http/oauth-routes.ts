@@ -1,0 +1,430 @@
+import * as http from 'node:http';
+import type { PcmConfig } from '../config.js';
+import { PcmError } from '../domain/errors.js';
+import { AGENT_CAPABILITY_SUMMARY, SUPPORTED_SCOPES } from '../mcp/scopes.js';
+import type { AuthService } from '../services/auth-service.js';
+import {
+  escapeHtml,
+  extractBasicCredentials,
+  parseCookies,
+  readFormOrJsonBody,
+  resolvePublicOrigin,
+  sendHtml,
+  sendJson,
+} from './utils.js';
+
+export const ADMIN_COOKIE_NAME = 'pcm_admin_session';
+
+function renderConsentPage(params: {
+  clientName: string;
+  isRecognized: boolean;
+  redirectUri: string;
+  scopes: string[];
+  state: string;
+  codeChallenge: string;
+  codeChallengeMethod: string;
+  clientId: string;
+  resource: string;
+  signedInEmail: string | null;
+  csrfToken: string | null;
+  errorMessage?: string;
+}): string {
+  const scopeItems = AGENT_CAPABILITY_SUMMARY.filter(
+    (item) => item.scope === 'invariant' || params.scopes.includes(item.scope)
+  )
+    .map(
+      (item) =>
+        `<li><span class="check">&#10003;</span><span>${escapeHtml(item.text)}</span></li>`
+    )
+    .join('');
+
+  const unrecognizedWarning = params.isRecognized
+    ? ''
+    : `<div class="warn"><strong>Unrecognized app:</strong> This client's callback (<code>${escapeHtml(
+        new URL(params.redirectUri).hostname
+      )}</code>) is not in our recognized AI host list. Only approve apps you set up yourself.</div>`;
+
+  const errorBanner = params.errorMessage
+    ? `<div class="err">${escapeHtml(params.errorMessage)}</div>`
+    : '';
+
+  const authFields = params.signedInEmail
+    ? `<p class="hint">Signed in as <strong>${escapeHtml(params.signedInEmail)}</strong></p>
+       <input type="hidden" name="csrf_token" value="${escapeHtml(params.csrfToken ?? '')}" />`
+    : `<label>Email<input type="email" name="email" autocomplete="username" required placeholder="admin@local.pcm" /></label>
+       <label>Password<input type="password" name="password" autocomplete="current-password" required placeholder="Your PCM password" /></label>`;
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Authorize ${escapeHtml(params.clientName)} — ZyroG²i PCM</title>
+<style>
+  :root{--bg:#0d102b;--card:#1a1e44;--line:#2d346b;--text:#f2f4ff;--muted:#a4abd6;--accent:#6b8cff;--ok:#4ade80;--warn:#fbbf24;--err:#f87171}
+  *{box-sizing:border-box}body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;background:radial-gradient(circle at top,#1d2356,var(--bg));color:var(--text);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+  .card{width:100%;max-width:440px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:24px;box-shadow:0 20px 60px rgba(0,0,0,.45)}
+  h1{margin:0 0 6px;font-size:20px}p.sub{margin:0 0 16px;color:var(--muted);font-size:14px}
+  .warn{background:rgba(251,191,36,.12);border:1px solid rgba(251,191,36,.4);color:#fde68a;border-radius:10px;padding:12px;margin-bottom:14px;font-size:13px}
+  .err{background:rgba(248,113,113,.14);border:1px solid rgba(248,113,113,.4);color:#fecaca;border-radius:10px;padding:10px 12px;margin-bottom:14px;font-size:13px}
+  ul{list-style:none;padding:0;margin:0 0 18px}li{display:flex;gap:10px;margin:8px 0;font-size:13.5px;color:var(--text)}
+  .check{color:var(--accent);font-weight:700}
+  label{display:block;font-size:13px;color:var(--muted);margin-bottom:12px}
+  input[type=email],input[type=password]{width:100%;margin-top:5px;padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:#101433;color:var(--text);font-size:15px}
+  .hint{font-size:13px;color:var(--muted);margin:0 0 14px}
+  .btns{display:flex;gap:10px;margin-top:16px}
+  button{flex:1;padding:11px 14px;border-radius:10px;border:none;font-weight:600;font-size:14px;cursor:pointer}
+  button.allow{background:var(--accent);color:#0b1029}
+  button.deny{background:transparent;border:1px solid var(--line);color:var(--muted)}
+  .scopes{font-size:12px;color:var(--muted);margin-top:14px;word-break:break-word}
+</style>
+</head>
+<body>
+  <main class="card">
+    <h1>Connect ${escapeHtml(params.clientName)}</h1>
+    <p class="sub">Sign in and approve access to your ZyroG²i PCM workspace.</p>
+    ${unrecognizedWarning}
+    ${errorBanner}
+    <ul>${scopeItems}</ul>
+    <form method="POST" action="/oauth/authorize">
+      <input type="hidden" name="client_id" value="${escapeHtml(params.clientId)}" />
+      <input type="hidden" name="redirect_uri" value="${escapeHtml(params.redirectUri)}" />
+      <input type="hidden" name="response_type" value="code" />
+      <input type="hidden" name="scope" value="${escapeHtml(params.scopes.join(' '))}" />
+      <input type="hidden" name="state" value="${escapeHtml(params.state)}" />
+      <input type="hidden" name="code_challenge" value="${escapeHtml(params.codeChallenge)}" />
+      <input type="hidden" name="code_challenge_method" value="${escapeHtml(params.codeChallengeMethod)}" />
+      <input type="hidden" name="resource" value="${escapeHtml(params.resource)}" />
+      ${authFields}
+      <div class="btns">
+        <button class="deny" type="submit" name="decision" value="deny" formnovalidate>Cancel</button>
+        <button class="allow" type="submit" name="decision" value="approve">Authorize</button>
+      </div>
+    </form>
+    <div class="scopes">Requested scopes: <code>${escapeHtml(params.scopes.join(' '))}</code></div>
+  </main>
+</body>
+</html>`;
+}
+
+function appendRedirectParams(baseUri: string, params: Record<string, string>): string {
+  const url = new URL(baseUri);
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== '') url.searchParams.set(k, v);
+  }
+  return url.toString();
+}
+
+export async function handleOAuthRoute(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  url: URL,
+  config: PcmConfig,
+  authService: AuthService
+): Promise<boolean> {
+  const origin = resolvePublicOrigin(config);
+  const method = (req.method ?? 'GET').toUpperCase();
+  const pathname = url.pathname;
+
+  // 1. OAuth 2.0 Protected Resource Metadata (RFC 9728)
+  if (
+    method === 'GET' &&
+    (pathname === '/.well-known/oauth-protected-resource' ||
+      pathname === '/.well-known/oauth-protected-resource/mcp' ||
+      pathname === '/.well-known/oauth-protected-resource/api/mcp')
+  ) {
+    const resourcePath = pathname.endsWith('/api/mcp')
+      ? '/api/mcp'
+      : pathname.endsWith('/mcp')
+        ? '/mcp'
+        : '/api/mcp';
+    sendJson(res, 200, {
+      resource: `${origin}${resourcePath}`,
+      authorization_servers: [config.oidcIssuer ?? origin],
+      scopes_supported: [...SUPPORTED_SCOPES],
+      bearer_methods_supported: ['header'],
+      resource_name: 'ZyroG2i PCM Deployment MCP',
+    });
+    return true;
+  }
+
+  // 2. OAuth 2.0 Authorization Server Metadata (RFC 8414)
+  if (
+    method === 'GET' &&
+    (pathname === '/.well-known/oauth-authorization-server' ||
+      pathname === '/.well-known/openid-configuration')
+  ) {
+    sendJson(res, 200, {
+      issuer: config.oidcIssuer ?? origin,
+      authorization_endpoint: `${origin}/oauth/authorize`,
+      token_endpoint: `${origin}/oauth/token`,
+      registration_endpoint: `${origin}/oauth/register`,
+      revocation_endpoint: `${origin}/oauth/revoke`,
+      response_types_supported: ['code'],
+      grant_types_supported: ['authorization_code', 'refresh_token'],
+      code_challenge_methods_supported: ['S256'],
+      token_endpoint_auth_methods_supported: ['none', 'client_secret_post', 'client_secret_basic'],
+      scopes_supported: [...SUPPORTED_SCOPES],
+      ...(config.oidcIssuer ? { external_oidc_configured: true } : {}),
+    });
+    return true;
+  }
+
+  // 3. Dynamic Client Registration (RFC 7591)
+  if (method === 'POST' && pathname === '/oauth/register') {
+    const body = await readFormOrJsonBody(req, config.maxBodyBytes);
+    try {
+      const created = authService.registerOAuthClient(body);
+      sendJson(res, 201, created);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      sendJson(res, 400, { error: 'invalid_client_metadata', error_description: msg });
+    }
+    return true;
+  }
+
+  // 4. Authorization Endpoint (GET consent screen)
+  if (method === 'GET' && pathname === '/oauth/authorize') {
+    const clientId = url.searchParams.get('client_id') ?? '';
+    const redirectUri = url.searchParams.get('redirect_uri') ?? '';
+    const responseType = url.searchParams.get('response_type') ?? '';
+    const codeChallenge = url.searchParams.get('code_challenge') ?? '';
+    const codeChallengeMethod = url.searchParams.get('code_challenge_method') ?? '';
+    const scope = url.searchParams.get('scope') ?? undefined;
+    const state = url.searchParams.get('state') ?? '';
+    const resource = url.searchParams.get('resource') ?? undefined;
+
+    try {
+      const validated = authService.getValidatedClientForAuthorize({
+        clientId,
+        redirectUri,
+        responseType,
+        codeChallenge,
+        codeChallengeMethod,
+        scope,
+        resource,
+      });
+
+      const cookies = parseCookies(req);
+      const admin = authService.verifyAdminSession(cookies[ADMIN_COOKIE_NAME]);
+
+      sendHtml(
+        res,
+        200,
+        renderConsentPage({
+          clientName: validated.client.client_name,
+          isRecognized: validated.client.is_recognized === 1,
+          redirectUri: validated.redirectUri,
+          scopes: validated.scopes,
+          state,
+          codeChallenge,
+          codeChallengeMethod,
+          clientId,
+          resource: validated.resource ?? '',
+          signedInEmail: admin?.email ?? null,
+          csrfToken: admin?.csrfToken ?? null,
+        })
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      sendJson(res, 400, { error: 'invalid_request', error_description: msg });
+    }
+    return true;
+  }
+
+  // 5. Authorization Endpoint (POST login + consent approval)
+  if (method === 'POST' && pathname === '/oauth/authorize') {
+    const body = await readFormOrJsonBody(req, config.maxBodyBytes);
+    const clientId = String(body.client_id ?? '');
+    const redirectUri = String(body.redirect_uri ?? '');
+    const responseType = String(body.response_type ?? 'code');
+    const codeChallenge = String(body.code_challenge ?? '');
+    const codeChallengeMethod = String(body.code_challenge_method ?? '');
+    const scope = body.scope ? String(body.scope) : undefined;
+    const state = String(body.state ?? '');
+    const resource = body.resource ? String(body.resource) : undefined;
+    const decision = String(body.decision ?? 'approve');
+
+    let validated: ReturnType<AuthService['getValidatedClientForAuthorize']>;
+    try {
+      validated = authService.getValidatedClientForAuthorize({
+        clientId,
+        redirectUri,
+        responseType,
+        codeChallenge,
+        codeChallengeMethod,
+        scope,
+        resource,
+      });
+    } catch (err) {
+      sendJson(res, 400, {
+        error: 'invalid_request',
+        error_description: err instanceof Error ? err.message : String(err),
+      });
+      return true;
+    }
+
+    if (decision === 'deny') {
+      res.statusCode = 302;
+      res.setHeader(
+        'Location',
+        appendRedirectParams(validated.redirectUri, {
+          error: 'access_denied',
+          state,
+          iss: origin,
+        })
+      );
+      res.end();
+      return true;
+    }
+
+    const cookies = parseCookies(req);
+    const admin = authService.verifyAdminSession(cookies[ADMIN_COOKIE_NAME]);
+    let user = null;
+    let extraHeaders: Record<string, string> | undefined;
+
+    if (admin) {
+      const providedCsrf = String(body.csrf_token ?? '');
+      if (!providedCsrf || providedCsrf !== admin.csrfToken) {
+        sendHtml(
+          res,
+          403,
+          renderConsentPage({
+            clientName: validated.client.client_name,
+            isRecognized: validated.client.is_recognized === 1,
+            redirectUri: validated.redirectUri,
+            scopes: validated.scopes,
+            state,
+            codeChallenge,
+            codeChallengeMethod,
+            clientId,
+            resource: validated.resource ?? '',
+            signedInEmail: admin.email,
+            csrfToken: admin.csrfToken,
+            errorMessage: 'Session verification failed (CSRF token mismatch). Please try again.',
+          })
+        );
+        return true;
+      }
+      user = authService.repo.findUserById(admin.userId) ?? null;
+    } else {
+      const email = String(body.email ?? '').trim();
+      const password = String(body.password ?? '');
+      user = authService.authenticateLocalUser(email, password);
+      if (!user) {
+        sendHtml(
+          res,
+          401,
+          renderConsentPage({
+            clientName: validated.client.client_name,
+            isRecognized: validated.client.is_recognized === 1,
+            redirectUri: validated.redirectUri,
+            scopes: validated.scopes,
+            state,
+            codeChallenge,
+            codeChallengeMethod,
+            clientId,
+            resource: validated.resource ?? '',
+            signedInEmail: null,
+            csrfToken: null,
+            errorMessage: 'Invalid email or password.',
+          })
+        );
+        return true;
+      }
+      const createdAdmin = authService.createAdminSession(user);
+      const secureFlag = origin.startsWith('https://') ? '; Secure' : '';
+      extraHeaders = {
+        'Set-Cookie': `${ADMIN_COOKIE_NAME}=${encodeURIComponent(createdAdmin.rawSession)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${config.adminSessionTtlSeconds}${secureFlag}`,
+      };
+    }
+
+    if (!user) {
+      sendJson(res, 401, { error: 'access_denied', error_description: 'User account unavailable' });
+      return true;
+    }
+
+    const code = authService.issueAuthorizationCode({
+      clientId: validated.client.client_id,
+      user,
+      redirectUri: validated.redirectUri,
+      scopes: validated.scopes,
+      resource: validated.resource,
+      codeChallenge,
+      codeChallengeMethod,
+    });
+
+    res.statusCode = 302;
+    if (extraHeaders) {
+      for (const [k, v] of Object.entries(extraHeaders)) res.setHeader(k, v);
+    }
+    res.setHeader(
+      'Location',
+      appendRedirectParams(validated.redirectUri, {
+        code,
+        state,
+        iss: origin, // RFC 9207 issuer verification
+      })
+    );
+    res.end();
+    return true;
+  }
+
+  // 6. Token Endpoint (authorization_code & rotating refresh_token)
+  if (method === 'POST' && pathname === '/oauth/token') {
+    const body = await readFormOrJsonBody(req, config.maxBodyBytes);
+    const basic = extractBasicCredentials(req);
+    const grantType = String(body.grant_type ?? '');
+    const clientId = String(basic?.clientId ?? body.client_id ?? '');
+    const clientSecret = basic?.clientSecret ?? (body.client_secret ? String(body.client_secret) : null);
+
+    try {
+      if (grantType === 'authorization_code') {
+        const tokenRes = authService.exchangeAuthorizationCode({
+          code: String(body.code ?? ''),
+          clientId,
+          clientSecret,
+          redirectUri: String(body.redirect_uri ?? ''),
+          codeVerifier: String(body.code_verifier ?? ''),
+        });
+        sendJson(res, 200, tokenRes);
+        return true;
+      }
+
+      if (grantType === 'refresh_token') {
+        const tokenRes = authService.exchangeRefreshToken({
+          refreshToken: String(body.refresh_token ?? ''),
+          clientId: clientId || null,
+          clientSecret,
+        });
+        sendJson(res, 200, tokenRes);
+        return true;
+      }
+
+      sendJson(res, 400, {
+        error: 'unsupported_grant_type',
+        error_description: 'Supported grant_types: authorization_code, refresh_token',
+      });
+    } catch (err) {
+      const isUnauthorized = err instanceof PcmError && err.code === 'UNAUTHORIZED';
+      sendJson(res, isUnauthorized ? 401 : 400, {
+        error: isUnauthorized ? 'invalid_client' : 'invalid_grant',
+        error_description: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return true;
+  }
+
+  // 7. Token Revocation (RFC 7009)
+  if (method === 'POST' && pathname === '/oauth/revoke') {
+    const body = await readFormOrJsonBody(req, config.maxBodyBytes);
+    const token = String(body.token ?? '').trim();
+    if (token) {
+      authService.revokeToken(token);
+    }
+    sendJson(res, 200, { revoked: true });
+    return true;
+  }
+
+  return false;
+}

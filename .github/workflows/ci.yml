@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-typecheck-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Strict TypeScript typecheck
+        run: npx tsc -p tsconfig.test.json --noEmit
+
+      - name: Production build
+        run: npm run build
+
+      - name: Run unit, integration (stdio + HTTP + OAuth + sleep/wake), and security tests
+        run: npm test
+
+  docker-build:
+    runs-on: ubuntu-latest
+    needs: build-typecheck-test
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build production Docker image
+        run: docker build -t zyrog2i-pcm-mcp:ci .

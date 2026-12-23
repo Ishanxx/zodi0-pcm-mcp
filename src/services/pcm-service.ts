@@ -1,21 +1,22 @@
-import * as crypto from 'crypto';
-import * as fs from 'fs';
-import * as path from 'path';
-import { PcmConfig, StderrLogger } from '../config';
-import { PcmError } from '../domain/errors';
+import * as crypto from 'node:crypto';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import type { PcmConfig, StderrLogger } from '../config.js';
+import { StderrLogger as DefaultLogger } from '../config.js';
+import { PcmError } from '../domain/errors.js';
 import {
   ARTIFACT_VERIFICATION_VALUES,
   ASSUMPTION_HANDLING_VALUES,
   AUTONOMY_VALUES,
-  AcceptanceCriterion,
-  ArtifactRecord,
+  type AcceptanceCriterion,
+  type ArtifactRecord,
   CAPABILITY_OBSERVATION_KINDS,
   CLARIFICATION_STRICTNESS_VALUES,
-  CapabilityObservationRecord,
-  DecisionOption,
-  DecisionRecord,
+  type CapabilityObservationRecord,
+  type DecisionOption,
+  type DecisionRecord,
   EXPERTISE_MODE_VALUES,
-  KnowledgeNavigationRecord,
+  type KnowledgeNavigationRecord,
   MAX_ARRAY_ITEMS,
   MAX_POINTER_TEXT_LENGTH,
   MAX_SHORT_TEXT_LENGTH,
@@ -23,26 +24,26 @@ import {
   MEMORY_SCOPES,
   MEMORY_STATUS_VALUES,
   MEMORY_TYPES,
-  MemoryRecord,
+  type MemoryRecord,
   PRIVACY_CLASSIFICATIONS,
   PROFILE_ALLOWLIST_FIELDS,
   PROJECT_STATUS_VALUES,
-  ProjectRecord,
-  ProvenanceInfo,
+  type ProjectRecord,
+  type ProvenanceInfo,
   RECEIPT_OUTCOME_VALUES,
   RISK_TOLERANCE_VALUES,
   RUNTIME_ROUTE_STATUS_VALUES,
-  ReceiptRecord,
-  RuntimeRouteRecord,
+  type ReceiptRecord,
+  type RuntimeRouteRecord,
   TASK_PRIORITY_VALUES,
   TASK_STATUS_VALUES,
   TASK_VERIFICATION_VALUES,
   TONE_VALUES,
-  TaskAssignment,
-  TaskBlocker,
-  TaskOpenQuestion,
-  TaskRecord,
-  UserProfile,
+  type TaskAssignment,
+  type TaskBlocker,
+  type TaskOpenQuestion,
+  type TaskRecord,
+  type UserProfile,
   VERBOSITY_VALUES,
   VERIFICATION_EFFORT_VALUES,
   assertEnum,
@@ -54,13 +55,15 @@ import {
   assertOptionalString,
   assertStringArray,
   assertUnitInterval,
+  canonicalizeJson,
   computePayloadHash,
+  escapeLikePattern,
   redactSecrets,
   validateArtifactReference,
   validatePagination,
   validateTaskStatusTransition,
-} from '../domain/schemas';
-import { SqliteDatabase } from '../storage/database';
+} from '../domain/schemas.js';
+import type { SqliteDatabase } from '../storage/database.js';
 import {
   mapArtifactRow,
   mapCapabilityObservationRow,
@@ -72,7 +75,7 @@ import {
   mapReceiptRow,
   mapRuntimeRouteRow,
   mapTaskRow,
-} from '../storage/repositories';
+} from '../storage/repositories/index.js';
 
 export interface PaginatedResult<T> {
   items: T[];
@@ -88,25 +91,55 @@ export interface MutationResult<T> {
   idempotent_replay: boolean;
 }
 
+export interface PcmServiceOptions {
+  namespace?: string;
+  exposeHostPaths?: boolean;
+}
+
 const DEFAULT_STALE_THRESHOLDS_SECONDS: Record<string, number> = {
-  last_known_availability: 300, // 5 minutes
-  measured_performance: 86400, // 24 hours
-  static_capability: 604800, // 7 days
+  last_known_availability: 300,
+  measured_performance: 86400,
+  static_capability: 604800,
 };
+
+const ALLOWED_ENTITY_TABLES = new Set([
+  'projects',
+  'tasks',
+  'memories',
+  'decisions',
+  'artifacts',
+  'runtime_routes',
+  'capability_observations',
+  'receipts',
+  'knowledge_navigation',
+]);
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
 export class PcmService {
   public readonly db: SqliteDatabase;
   public readonly config: PcmConfig;
   public readonly logger: StderrLogger;
+  private readonly boundNamespace: string;
+  private readonly exposeHostPaths: boolean;
 
-  constructor(db: SqliteDatabase, config: PcmConfig, logger?: StderrLogger) {
+  constructor(
+    db: SqliteDatabase,
+    config: PcmConfig,
+    logger?: StderrLogger,
+    options?: PcmServiceOptions
+  ) {
     this.db = db;
     this.config = config;
-    this.logger = logger ?? new StderrLogger(config.logLevel, config.namespace);
+    this.boundNamespace = options?.namespace ?? config.namespace;
+    this.exposeHostPaths = options?.exposeHostPaths ?? config.transport === 'stdio';
+    this.logger = logger ?? new DefaultLogger(config.logLevel, this.boundNamespace);
   }
 
-  private get namespace(): string {
-    return this.config.namespace;
+  public get namespace(): string {
+    return this.boundNamespace;
   }
 
   private nowIso(): string {
@@ -118,10 +151,20 @@ export class PcmService {
     return prefix ? `${prefix}_${uuid}` : uuid;
   }
 
+  private get artifactRootForNamespace(): string {
+    return this.boundNamespace === this.config.namespace
+      ? this.config.artifactRoot
+      : path.join(this.config.artifactRoot, this.boundNamespace);
+  }
+
+  private get exportDirForNamespace(): string {
+    return this.boundNamespace === this.config.namespace
+      ? this.config.exportDir
+      : path.join(this.config.exportDir, this.boundNamespace);
+  }
+
   private validateProvenance(raw: unknown): ProvenanceInfo | null {
-    if (raw === undefined || raw === null) {
-      return null;
-    }
+    if (raw === undefined || raw === null) return null;
     const obj = assertObject(raw, 'provenance');
     assertNoSecrets(obj, 'provenance');
     return {
@@ -153,14 +196,16 @@ export class PcmService {
   }
 
   /**
-   * Verify that an entity ID exists in the given table and belongs to the server's namespace.
-   * If the ID exists in another namespace, throw NAMESPACE_MISMATCH.
-   * If it does not exist at all, throw NOT_FOUND.
+   * Multi-tenant invariant: ALWAYS return NOT_FOUND if an entity does not exist in THIS namespace.
+   * Never distinguish "exists in another namespace" from "does not exist" (closes ID enumeration oracle).
    */
   private assertEntityInNamespace(table: string, id: string, entityLabel: string): void {
-    const row = this.db.get<{ id: string; namespace_id: string }>(
-      `SELECT id, namespace_id FROM ${table} WHERE id = ?`,
-      [id]
+    if (!ALLOWED_ENTITY_TABLES.has(table)) {
+      throw new PcmError('INTERNAL_ERROR', `Invalid entity table "${table}"`);
+    }
+    const row = this.db.get<{ id: string }>(
+      `SELECT id FROM ${table} WHERE id = ? AND namespace_id = ?`,
+      [id, this.namespace]
     );
     if (!row) {
       throw new PcmError('NOT_FOUND', `${entityLabel} "${id}" was not found`, {
@@ -168,24 +213,25 @@ export class PcmService {
         id,
       });
     }
-    if (row.namespace_id !== this.namespace) {
-      throw new PcmError(
-        'NAMESPACE_MISMATCH',
-        `${entityLabel} "${id}" belongs to a different namespace and cannot be accessed`,
-        { entity: entityLabel, id }
-      );
+  }
+
+  private assertIdAvailable(table: string, id: string): void {
+    if (!ALLOWED_ENTITY_TABLES.has(table)) {
+      throw new PcmError('INTERNAL_ERROR', `Invalid entity table "${table}"`);
+    }
+    const existing = this.db.get(`SELECT 1 FROM ${table} WHERE id = ?`, [id]);
+    if (existing) {
+      throw new PcmError('CONFLICT', `Identifier "${id}" is unavailable`);
     }
   }
 
-  /**
-   * Atomic write wrapper with idempotency key ledger and mandatory operational receipt.
-   */
   private executeWriteWithReceipt<T>(params: {
     operation: string;
     eventType: string;
     rawInput: Record<string, unknown>;
     mutate: (now: string) => {
       entity: T;
+      entityId?: string | null;
       taskId?: string | null;
       projectId?: string | null;
       summary: string;
@@ -198,21 +244,9 @@ export class PcmService {
     const { operation, eventType, rawInput, mutate } = params;
     assertNoCallerNamespaceSpoofing(rawInput, this.namespace);
 
-    const idempotencyKey = assertOptionalString(
-      rawInput.idempotency_key,
-      'idempotency_key',
-      MAX_SHORT_TEXT_LENGTH
-    );
-    const correlationId = assertOptionalString(
-      rawInput.correlation_id,
-      'correlation_id',
-      MAX_SHORT_TEXT_LENGTH
-    );
-    const actorAttribution = assertOptionalString(
-      rawInput.actor_attribution,
-      'actor_attribution',
-      MAX_SHORT_TEXT_LENGTH
-    );
+    const idempotencyKey = assertOptionalString(rawInput.idempotency_key, 'idempotency_key', MAX_SHORT_TEXT_LENGTH);
+    const correlationId = assertOptionalString(rawInput.correlation_id, 'correlation_id', MAX_SHORT_TEXT_LENGTH);
+    const actorAttribution = assertOptionalString(rawInput.actor_attribution, 'actor_attribution', MAX_SHORT_TEXT_LENGTH);
     const payloadHash = idempotencyKey ? computePayloadHash(operation, rawInput) : null;
 
     return this.db.transaction(() => {
@@ -220,50 +254,28 @@ export class PcmService {
         const existingKey = this.db.get<{
           operation: string;
           payload_hash: string;
-          receipt_id: string;
           response_json: string;
         }>(
-          `SELECT operation, payload_hash, receipt_id, response_json
+          `SELECT operation, payload_hash, response_json
            FROM idempotency_keys
            WHERE namespace_id = ? AND idempotency_key = ?`,
           [this.namespace, idempotencyKey]
         );
-
         if (existingKey) {
           if (existingKey.operation !== operation || existingKey.payload_hash !== payloadHash) {
             throw new PcmError(
               'DUPLICATE_IDEMPOTENCY_KEY',
               `Idempotency key "${idempotencyKey}" was already used with a different operation or payload`,
-              {
-                idempotency_key: idempotencyKey,
-                existing_operation: existingKey.operation,
-                requested_operation: operation,
-              }
+              { idempotency_key: idempotencyKey, existing_operation: existingKey.operation, requested_operation: operation }
             );
           }
-
-          const cached = JSON.parse(existingKey.response_json) as {
-            entity: T;
-            receipt: ReceiptRecord;
-          };
-          return {
-            entity: cached.entity,
-            receipt: cached.receipt,
-            idempotent_replay: true,
-          };
+          const cached = JSON.parse(existingKey.response_json) as { entity: T; receipt: ReceiptRecord };
+          return { entity: cached.entity, receipt: cached.receipt, idempotent_replay: true };
         }
       }
 
       const now = this.nowIso();
       const mutationOut = mutate(now);
-
-      // Test fault injection hook AFTER entity mutation but BEFORE transaction commit
-      if (rawInput._test_force_fail_after_mutation === true) {
-        throw new PcmError(
-          'INTERNAL_ERROR',
-          'Simulated transaction failure after entity mutation for rollback verification'
-        );
-      }
 
       const receiptId = this.newId('rcpt');
       const safeSummary = redactSecrets(mutationOut.summary);
@@ -295,17 +307,10 @@ export class PcmService {
         ]
       );
 
-      if (rawInput._test_force_fail_after_receipt === true) {
-        throw new PcmError(
-          'INTERNAL_ERROR',
-          'Simulated transaction failure after receipt insert for rollback verification'
-        );
-      }
-
-      const receiptRow = this.db.get(
-        'SELECT * FROM receipts WHERE id = ? AND namespace_id = ?',
-        [receiptId, this.namespace]
-      );
+      const receiptRow = this.db.get('SELECT * FROM receipts WHERE id = ? AND namespace_id = ?', [
+        receiptId,
+        this.namespace,
+      ]);
       if (!receiptRow) {
         throw new PcmError('INTERNAL_ERROR', 'Failed to read committed receipt');
       }
@@ -314,8 +319,8 @@ export class PcmService {
       if (idempotencyKey && payloadHash) {
         this.db.run(
           `INSERT INTO idempotency_keys (
-            namespace_id, idempotency_key, operation, payload_hash, receipt_id, response_json, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            namespace_id, idempotency_key, operation, payload_hash, receipt_id, response_json, created_at, entity_id
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             this.namespace,
             idempotencyKey,
@@ -324,15 +329,12 @@ export class PcmService {
             receiptId,
             JSON.stringify({ entity: mutationOut.entity, receipt }),
             now,
+            mutationOut.entityId ?? null,
           ]
         );
       }
 
-      return {
-        entity: mutationOut.entity,
-        receipt,
-        idempotent_replay: false,
-      };
+      return { entity: mutationOut.entity, receipt, idempotent_replay: false };
     });
   }
 
@@ -347,76 +349,54 @@ export class PcmService {
     }
     const probe = this.db.get<{ ok: number }>('SELECT 1 as ok');
     const schema = this.db.getSchemaStatus();
-    if (!probe || probe.ok !== 1 || !schema.foreign_keys_enabled || !schema.is_up_to_date) {
-      throw new PcmError('STORAGE_UNAVAILABLE', 'Database readiness check failed', {
-        schema,
-      });
+    if (!probe || Number(probe.ok) !== 1 || !schema.foreign_keys_enabled || !schema.is_up_to_date) {
+      throw new PcmError('STORAGE_UNAVAILABLE', 'Database readiness check failed');
     }
 
-    const counts = {
-      projects:
-        this.db.get<{ cnt: number }>('SELECT COUNT(*) as cnt FROM projects WHERE namespace_id = ?', [
+    const count = (table: string): number =>
+      Number(
+        this.db.get<{ cnt: number }>(`SELECT COUNT(*) as cnt FROM ${table} WHERE namespace_id = ?`, [
           this.namespace,
-        ])?.cnt ?? 0,
-      tasks:
-        this.db.get<{ cnt: number }>('SELECT COUNT(*) as cnt FROM tasks WHERE namespace_id = ?', [
-          this.namespace,
-        ])?.cnt ?? 0,
-      memories:
-        this.db.get<{ cnt: number }>('SELECT COUNT(*) as cnt FROM memories WHERE namespace_id = ?', [
-          this.namespace,
-        ])?.cnt ?? 0,
-      decisions:
-        this.db.get<{ cnt: number }>(
-          'SELECT COUNT(*) as cnt FROM decisions WHERE namespace_id = ?',
-          [this.namespace]
-        )?.cnt ?? 0,
-      artifacts:
-        this.db.get<{ cnt: number }>(
-          'SELECT COUNT(*) as cnt FROM artifacts WHERE namespace_id = ?',
-          [this.namespace]
-        )?.cnt ?? 0,
-      runtime_routes:
-        this.db.get<{ cnt: number }>(
-          'SELECT COUNT(*) as cnt FROM runtime_routes WHERE namespace_id = ?',
-          [this.namespace]
-        )?.cnt ?? 0,
-      capability_observations:
-        this.db.get<{ cnt: number }>(
-          'SELECT COUNT(*) as cnt FROM capability_observations WHERE namespace_id = ?',
-          [this.namespace]
-        )?.cnt ?? 0,
-      receipts:
-        this.db.get<{ cnt: number }>('SELECT COUNT(*) as cnt FROM receipts WHERE namespace_id = ?', [
-          this.namespace,
-        ])?.cnt ?? 0,
-    };
+        ])?.cnt ?? 0
+      );
 
     return {
       status: 'ready',
-      service: 'ZyroG2i_PCM_Deployment_MCP_MVP_v2',
+      service: 'zyrog2i-pcm-deployment-mcp',
+      version: '3.0.0',
       namespace: this.namespace,
       timestamp: this.nowIso(),
       schema,
       storage: {
-        engine: 'sqlite',
-        db_path: this.config.dbPath,
-        artifact_root: this.config.artifactRoot,
-        export_dir: this.config.exportDir,
+        engine: this.db.driver.engine,
+        ...(this.exposeHostPaths
+          ? {
+              db_path: this.config.dbPath,
+              artifact_root: this.artifactRootForNamespace,
+              export_dir: this.exportDirForNamespace,
+            }
+          : {}),
       },
-      namespace_counts: counts,
+      namespace_counts: {
+        projects: count('projects'),
+        tasks: count('tasks'),
+        memories: count('memories'),
+        decisions: count('decisions'),
+        artifacts: count('artifacts'),
+        runtime_routes: count('runtime_routes'),
+        capability_observations: count('capability_observations'),
+        receipts: count('receipts'),
+      },
     };
   }
 
   // ==========================================================================
-  // 2. User Profile (Get / Update)
+  // 2. User Profile
   // ==========================================================================
 
   private ensureDefaultProfile(): UserProfile {
     const existing = this.db.get('SELECT * FROM profiles WHERE namespace_id = ?', [this.namespace]);
-    if (existing) {
-      return mapProfileRow(existing);
-    }
+    if (existing) return mapProfileRow(existing);
     const now = this.nowIso();
     const id = `profile_${this.namespace}`;
     this.db.run(
@@ -424,26 +404,11 @@ export class PcmService {
         id, namespace_id, clarification_strictness, risk_tolerance, tone, verbosity,
         expertise_mode, assumption_handling, verification_effort, autonomy,
         version, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
-      [
-        id,
-        this.namespace,
-        'medium',
-        'moderate',
-        'direct',
-        'concise',
-        'expert',
-        'state_explicitly',
-        'strict',
-        'collaborative',
-        now,
-        now,
-      ]
+      ) VALUES (?, ?, 'medium', 'moderate', 'direct', 'concise', 'expert', 'state_explicitly', 'strict', 'collaborative', 1, ?, ?)`,
+      [id, this.namespace, now, now]
     );
     const created = this.db.get('SELECT * FROM profiles WHERE namespace_id = ?', [this.namespace]);
-    if (!created) {
-      throw new PcmError('INTERNAL_ERROR', 'Failed to initialize default profile');
-    }
+    if (!created) throw new PcmError('INTERNAL_ERROR', 'Failed to initialize default profile');
     return mapProfileRow(created);
   }
 
@@ -458,39 +423,28 @@ export class PcmService {
     assertNoSecrets(input, 'profile_update');
 
     const expectedVersion = assertExpectedVersion(input.expected_version);
-
     const allowedTopLevelKeys = new Set<string>([
       ...PROFILE_ALLOWLIST_FIELDS,
       'expected_version',
       'idempotency_key',
       'correlation_id',
       'actor_attribution',
-      '_test_force_fail_after_mutation',
-      '_test_force_fail_after_receipt',
     ]);
-
     for (const key of Object.keys(input)) {
       if (!allowedTopLevelKeys.has(key)) {
         throw new PcmError(
           'INVALID_INPUT',
-          `Unapproved profile field "${key}". Profile accepts only allowlisted interaction/preference fields and never overrides safety, truthfulness, or verification rules.`,
+          `Unapproved profile field "${key}". Only allowlisted interaction preferences are accepted.`,
           { field: key, reason: 'UNAPPROVED_PROFILE_FIELD', allowed_fields: PROFILE_ALLOWLIST_FIELDS }
         );
       }
     }
 
-    const touchedFields: string[] = [];
-    for (const k of PROFILE_ALLOWLIST_FIELDS) {
-      if (input[k] !== undefined) {
-        touchedFields.push(k);
-      }
-    }
+    const touchedFields = PROFILE_ALLOWLIST_FIELDS.filter((k) => input[k] !== undefined);
     if (touchedFields.length === 0) {
-      throw new PcmError(
-        'INVALID_INPUT',
-        'At least one allowlisted profile field must be provided for update',
-        { allowed_fields: PROFILE_ALLOWLIST_FIELDS }
-      );
+      throw new PcmError('INVALID_INPUT', 'At least one allowlisted profile field must be provided', {
+        allowed_fields: PROFILE_ALLOWLIST_FIELDS,
+      });
     }
 
     return this.executeWriteWithReceipt({
@@ -502,7 +456,7 @@ export class PcmService {
         if (current.version !== expectedVersion) {
           throw new PcmError(
             'VERSION_CONFLICT',
-            `Profile version conflict: expected_version=${expectedVersion}, actual_version=${current.version}`,
+            `Profile version conflict: expected=${expectedVersion}, actual=${current.version}`,
             { expected_version: expectedVersion, actual_version: current.version }
           );
         }
@@ -511,64 +465,38 @@ export class PcmService {
           ...current,
           clarification_strictness:
             input.clarification_strictness !== undefined
-              ? assertEnum(
-                  input.clarification_strictness,
-                  CLARIFICATION_STRICTNESS_VALUES,
-                  'clarification_strictness'
-                )
+              ? assertEnum(input.clarification_strictness, CLARIFICATION_STRICTNESS_VALUES, 'clarification_strictness')
               : current.clarification_strictness,
           risk_tolerance:
             input.risk_tolerance !== undefined
               ? assertEnum(input.risk_tolerance, RISK_TOLERANCE_VALUES, 'risk_tolerance')
               : current.risk_tolerance,
-          tone:
-            input.tone !== undefined
-              ? assertEnum(input.tone, TONE_VALUES, 'tone')
-              : current.tone,
+          tone: input.tone !== undefined ? assertEnum(input.tone, TONE_VALUES, 'tone') : current.tone,
           verbosity:
-            input.verbosity !== undefined
-              ? assertEnum(input.verbosity, VERBOSITY_VALUES, 'verbosity')
-              : current.verbosity,
+            input.verbosity !== undefined ? assertEnum(input.verbosity, VERBOSITY_VALUES, 'verbosity') : current.verbosity,
           expertise_mode:
             input.expertise_mode !== undefined
               ? assertEnum(input.expertise_mode, EXPERTISE_MODE_VALUES, 'expertise_mode')
               : current.expertise_mode,
           assumption_handling:
             input.assumption_handling !== undefined
-              ? assertEnum(
-                  input.assumption_handling,
-                  ASSUMPTION_HANDLING_VALUES,
-                  'assumption_handling'
-                )
+              ? assertEnum(input.assumption_handling, ASSUMPTION_HANDLING_VALUES, 'assumption_handling')
               : current.assumption_handling,
           verification_effort:
             input.verification_effort !== undefined
-              ? assertEnum(
-                  input.verification_effort,
-                  VERIFICATION_EFFORT_VALUES,
-                  'verification_effort'
-                )
+              ? assertEnum(input.verification_effort, VERIFICATION_EFFORT_VALUES, 'verification_effort')
               : current.verification_effort,
           autonomy:
-            input.autonomy !== undefined
-              ? assertEnum(input.autonomy, AUTONOMY_VALUES, 'autonomy')
-              : current.autonomy,
+            input.autonomy !== undefined ? assertEnum(input.autonomy, AUTONOMY_VALUES, 'autonomy') : current.autonomy,
           version: current.version + 1,
           updated_at: now,
         };
 
         const res = this.db.run(
           `UPDATE profiles
-           SET clarification_strictness = ?,
-               risk_tolerance = ?,
-               tone = ?,
-               verbosity = ?,
-               expertise_mode = ?,
-               assumption_handling = ?,
-               verification_effort = ?,
-               autonomy = ?,
-               version = ?,
-               updated_at = ?
+           SET clarification_strictness = ?, risk_tolerance = ?, tone = ?, verbosity = ?,
+               expertise_mode = ?, assumption_handling = ?, verification_effort = ?, autonomy = ?,
+               version = ?, updated_at = ?
            WHERE namespace_id = ? AND version = ?`,
           [
             next.clarification_strictness,
@@ -585,14 +513,12 @@ export class PcmService {
             expectedVersion,
           ]
         );
-
-        if (res.changes !== 1) {
-          throw new PcmError('VERSION_CONFLICT', 'Profile update conflicted concurrently');
-        }
+        if (res.changes !== 1) throw new PcmError('VERSION_CONFLICT', 'Profile update conflicted concurrently');
 
         return {
           entity: next,
-          summary: `Updated user profile preferences (${touchedFields.join(', ')}) to v${next.version}`,
+          entityId: next.id,
+          summary: `Updated user profile (${touchedFields.join(', ')}) to v${next.version}`,
           stateVersions: { profile: next.version },
           metadata: { updated_fields: touchedFields },
         };
@@ -601,21 +527,14 @@ export class PcmService {
   }
 
   // ==========================================================================
-  // 3. Memory Operations (Create, Search, Update, Archive, Permanent Forget)
+  // 3. Memory Operations
   // ==========================================================================
 
   private upsertMemorySearchIndex(memory: MemoryRecord): void {
-    const searchable = [
-      memory.content,
-      memory.type,
-      memory.scope,
-      memory.source_type ?? '',
-      memory.source_ref ?? '',
-    ]
+    const searchable = [memory.content, memory.type, memory.scope, memory.source_type ?? '', memory.source_ref ?? '']
       .join(' ')
       .toLowerCase();
     const tagsText = memory.tags.join(' ').toLowerCase();
-
     this.db.run(
       `INSERT INTO memories_search_index (memory_id, namespace_id, searchable_text, tags_text, updated_at)
        VALUES (?, ?, ?, ?, ?)
@@ -637,25 +556,19 @@ export class PcmService {
     const scope = assertEnum(input.scope, MEMORY_SCOPES, 'scope');
     const projectId = assertOptionalString(input.project_id, 'project_id', MAX_SHORT_TEXT_LENGTH);
     const taskId = assertOptionalString(input.task_id, 'task_id', MAX_SHORT_TEXT_LENGTH);
-
     if (scope === 'project' && !projectId) {
       throw new PcmError('INVALID_INPUT', 'project_id is required when memory scope is "project"');
     }
     if (scope === 'task' && !taskId) {
       throw new PcmError('INVALID_INPUT', 'task_id is required when memory scope is "task"');
     }
-
     const tags = assertStringArray(input.tags, 'tags', 50, 128);
     const sourceType = assertOptionalString(input.source_type, 'source_type', MAX_SHORT_TEXT_LENGTH);
     const sourceRef = assertOptionalString(input.source_ref, 'source_ref', MAX_SHORT_TEXT_LENGTH);
     const confidence = assertUnitInterval(input.confidence, 'confidence');
     const privacyClassification =
       input.privacy_classification !== undefined
-        ? assertEnum(
-            input.privacy_classification,
-            PRIVACY_CLASSIFICATIONS,
-            'privacy_classification'
-          )
+        ? assertEnum(input.privacy_classification, PRIVACY_CLASSIFICATIONS, 'privacy_classification')
         : 'internal';
     const expiresAt = assertOptionalString(input.expires_at, 'expires_at', 64);
     const provenance = this.validateProvenance(input.provenance);
@@ -665,22 +578,12 @@ export class PcmService {
       eventType: 'memory.created',
       rawInput: input,
       mutate: (now) => {
-        if (projectId) {
-          this.assertEntityInNamespace('projects', projectId, 'Project');
-        }
-        if (taskId) {
-          this.assertEntityInNamespace('tasks', taskId, 'Task');
-        }
+        if (projectId) this.assertEntityInNamespace('projects', projectId, 'Project');
+        if (taskId) this.assertEntityInNamespace('tasks', taskId, 'Task');
 
         const id =
-          input.id !== undefined
-            ? assertNonEmptyString(input.id, 'id', MAX_SHORT_TEXT_LENGTH)
-            : this.newId('mem');
-
-        const existing = this.db.get('SELECT id FROM memories WHERE id = ?', [id]);
-        if (existing) {
-          throw new PcmError('INVALID_INPUT', `Memory with id "${id}" already exists`);
-        }
+          input.id !== undefined ? assertNonEmptyString(input.id, 'id', MAX_SHORT_TEXT_LENGTH) : this.newId('mem');
+        this.assertIdAvailable('memories', id);
 
         const record: MemoryRecord = {
           id,
@@ -730,12 +633,11 @@ export class PcmService {
             record.updated_at,
           ]
         );
-
         this.upsertMemorySearchIndex(record);
 
-        // Invariant: Never copy raw memory content into receipts so permanent forgetting leaves zero content in receipts.
         return {
           entity: record,
+          entityId: record.id,
           taskId: record.task_id,
           projectId: record.project_id,
           summary: `Created ${record.type} memory ${record.id} (scope=${record.scope})`,
@@ -758,27 +660,20 @@ export class PcmService {
     const { limit, offset } = validatePagination(input);
 
     const query = assertOptionalString(input.query, 'query', MAX_SHORT_TEXT_LENGTH);
-    const type =
-      input.type !== undefined ? assertEnum(input.type, MEMORY_TYPES, 'type') : null;
-    const scope =
-      input.scope !== undefined ? assertEnum(input.scope, MEMORY_SCOPES, 'scope') : null;
+    const type = input.type !== undefined ? assertEnum(input.type, MEMORY_TYPES, 'type') : null;
+    const scope = input.scope !== undefined ? assertEnum(input.scope, MEMORY_SCOPES, 'scope') : null;
     const projectId = assertOptionalString(input.project_id, 'project_id', MAX_SHORT_TEXT_LENGTH);
     const taskId = assertOptionalString(input.task_id, 'task_id', MAX_SHORT_TEXT_LENGTH);
     const tag = assertOptionalString(input.tag, 'tag', 128);
-    const status =
-      input.status !== undefined
-        ? assertEnum(input.status, MEMORY_STATUS_VALUES, 'status')
-        : 'active';
+    const status = input.status !== undefined ? assertEnum(input.status, MEMORY_STATUS_VALUES, 'status') : 'active';
     const includeExpired = input.include_expired === true;
 
     const whereClauses: string[] = ['m.namespace_id = ?'];
     const params: unknown[] = [this.namespace];
-
     if (input.include_all_statuses !== true) {
       whereClauses.push('m.status = ?');
       params.push(status);
     }
-
     if (type) {
       whereClauses.push('m.type = ?');
       params.push(type);
@@ -800,12 +695,12 @@ export class PcmService {
       params.push(this.nowIso());
     }
     if (query) {
-      whereClauses.push('idx.searchable_text LIKE ?');
-      params.push(`%${query.toLowerCase()}%`);
+      whereClauses.push("idx.searchable_text LIKE ? ESCAPE '\\'");
+      params.push(`%${escapeLikePattern(query.toLowerCase())}%`);
     }
     if (tag) {
-      whereClauses.push('idx.tags_text LIKE ?');
-      params.push(`%${tag.toLowerCase()}%`);
+      whereClauses.push("idx.tags_text LIKE ? ESCAPE '\\'");
+      params.push(`%${escapeLikePattern(tag.toLowerCase())}%`);
     }
 
     const whereSql = whereClauses.join(' AND ');
@@ -827,15 +722,8 @@ export class PcmService {
        LIMIT ? OFFSET ?`,
       [...params, limit, offset]
     );
-
     const items = rows.map(mapMemoryRow);
-    return {
-      items,
-      total_count: totalCount,
-      limit,
-      offset,
-      has_more: offset + items.length < totalCount,
-    };
+    return { items, total_count: totalCount, limit, offset, has_more: offset + items.length < totalCount };
   }
 
   public memoryUpdate(rawInput: Record<string, unknown>): MutationResult<MemoryRecord> {
@@ -852,91 +740,42 @@ export class PcmService {
       rawInput: input,
       mutate: (now) => {
         this.assertEntityInNamespace('memories', id, 'Memory');
-        const row = this.db.get('SELECT * FROM memories WHERE id = ? AND namespace_id = ?', [
-          id,
-          this.namespace,
-        ]);
-        if (!row) {
-          throw new PcmError('NOT_FOUND', `Memory "${id}" not found`);
-        }
+        const row = this.db.get('SELECT * FROM memories WHERE id = ? AND namespace_id = ?', [id, this.namespace]);
+        if (!row) throw new PcmError('NOT_FOUND', `Memory "${id}" was not found`);
         const current = mapMemoryRow(row);
         if (current.version !== expectedVersion) {
           throw new PcmError(
             'VERSION_CONFLICT',
-            `Memory "${id}" version conflict: expected_version=${expectedVersion}, actual_version=${current.version}`,
+            `Memory "${id}" version conflict: expected=${expectedVersion}, actual=${current.version}`,
             { id, expected_version: expectedVersion, actual_version: current.version }
           );
         }
 
-        const nextContent =
-          input.content !== undefined
-            ? assertNonEmptyString(input.content, 'content', MAX_TEXT_LENGTH)
-            : current.content;
-        const nextType =
-          input.type !== undefined
-            ? assertEnum(input.type, MEMORY_TYPES, 'type')
-            : current.type;
-        const nextTags =
-          input.tags !== undefined
-            ? assertStringArray(input.tags, 'tags', 50, 128)
-            : current.tags;
-        const nextConfidence =
-          input.confidence !== undefined
-            ? assertUnitInterval(input.confidence, 'confidence')
-            : current.confidence;
-        const nextStatus =
-          input.status !== undefined
-            ? assertEnum(input.status, MEMORY_STATUS_VALUES, 'status')
-            : current.status;
-        const nextPrivacy =
-          input.privacy_classification !== undefined
-            ? assertEnum(
-                input.privacy_classification,
-                PRIVACY_CLASSIFICATIONS,
-                'privacy_classification'
-              )
-            : current.privacy_classification;
-        const nextExpiresAt =
-          input.expires_at !== undefined
-            ? assertOptionalString(input.expires_at, 'expires_at', 64)
-            : current.expires_at;
-        const nextSourceType =
-          input.source_type !== undefined
-            ? assertOptionalString(input.source_type, 'source_type', MAX_SHORT_TEXT_LENGTH)
-            : current.source_type;
-        const nextSourceRef =
-          input.source_ref !== undefined
-            ? assertOptionalString(input.source_ref, 'source_ref', MAX_SHORT_TEXT_LENGTH)
-            : current.source_ref;
-
         const updated: MemoryRecord = {
           ...current,
-          content: nextContent,
-          type: nextType,
-          tags: nextTags,
-          confidence: nextConfidence,
-          status: nextStatus,
-          privacy_classification: nextPrivacy,
-          expires_at: nextExpiresAt,
-          source_type: nextSourceType,
-          source_ref: nextSourceRef,
+          content: input.content !== undefined ? assertNonEmptyString(input.content, 'content', MAX_TEXT_LENGTH) : current.content,
+          type: input.type !== undefined ? assertEnum(input.type, MEMORY_TYPES, 'type') : current.type,
+          tags: input.tags !== undefined ? assertStringArray(input.tags, 'tags', 50, 128) : current.tags,
+          confidence: input.confidence !== undefined ? assertUnitInterval(input.confidence, 'confidence') : current.confidence,
+          status: input.status !== undefined ? assertEnum(input.status, MEMORY_STATUS_VALUES, 'status') : current.status,
+          privacy_classification:
+            input.privacy_classification !== undefined
+              ? assertEnum(input.privacy_classification, PRIVACY_CLASSIFICATIONS, 'privacy_classification')
+              : current.privacy_classification,
+          expires_at: input.expires_at !== undefined ? assertOptionalString(input.expires_at, 'expires_at', 64) : current.expires_at,
+          source_type:
+            input.source_type !== undefined ? assertOptionalString(input.source_type, 'source_type', MAX_SHORT_TEXT_LENGTH) : current.source_type,
+          source_ref:
+            input.source_ref !== undefined ? assertOptionalString(input.source_ref, 'source_ref', MAX_SHORT_TEXT_LENGTH) : current.source_ref,
           version: current.version + 1,
           updated_at: now,
         };
 
         const res = this.db.run(
           `UPDATE memories
-           SET content = ?,
-               type = ?,
-               tags_json = ?,
-               confidence = ?,
-               status = ?,
-               privacy_classification = ?,
-               expires_at = ?,
-               source_type = ?,
-               source_ref = ?,
-               version = ?,
-               updated_at = ?
+           SET content = ?, type = ?, tags_json = ?, confidence = ?, status = ?,
+               privacy_classification = ?, expires_at = ?, source_type = ?, source_ref = ?,
+               version = ?, updated_at = ?
            WHERE id = ? AND namespace_id = ? AND version = ?`,
           [
             updated.content,
@@ -955,15 +794,12 @@ export class PcmService {
             expectedVersion,
           ]
         );
-
-        if (res.changes !== 1) {
-          throw new PcmError('VERSION_CONFLICT', `Memory "${id}" concurrent update conflict`);
-        }
-
+        if (res.changes !== 1) throw new PcmError('VERSION_CONFLICT', `Memory "${id}" concurrent update conflict`);
         this.upsertMemorySearchIndex(updated);
 
         return {
           entity: updated,
+          entityId: updated.id,
           taskId: updated.task_id,
           projectId: updated.project_id,
           summary: `Updated memory ${updated.id} to v${updated.version} (status=${updated.status})`,
@@ -981,42 +817,24 @@ export class PcmService {
 
   public memoryArchive(rawInput: Record<string, unknown>): MutationResult<MemoryRecord> {
     const input = assertObject(rawInput, 'memory_archive');
-    return this.memoryUpdate({
-      ...input,
-      status: 'archived',
-    });
+    return this.memoryUpdate({ ...input, status: 'archived' });
   }
 
-  public memoryForget(
-    rawInput: Record<string, unknown>
-  ): MutationResult<{ forgotten_id: string; purged: true }> {
+  public memoryForget(rawInput: Record<string, unknown>): MutationResult<{ forgotten_id: string; purged: true }> {
     const input = assertObject(rawInput, 'memory_forget');
     assertNoCallerNamespaceSpoofing(input, this.namespace);
-
     const id = assertNonEmptyString(input.id, 'id', MAX_SHORT_TEXT_LENGTH);
 
-    // Permanent forgetting requires meaningful confirmation
-    if (
-      input.confirm_permanent_delete !== true ||
-      input.confirmation_phrase !== 'PERMANENTLY_FORGET'
-    ) {
+    if (input.confirm_permanent_delete !== true || input.confirmation_phrase !== 'PERMANENTLY_FORGET') {
       throw new PcmError(
         'CONFIRMATION_REQUIRED',
-        'Permanent memory forgetting requires confirm_permanent_delete=true and confirmation_phrase="PERMANENTLY_FORGET". Use memory_archive by default.',
-        {
-          id,
-          required_fields: {
-            confirm_permanent_delete: true,
-            confirmation_phrase: 'PERMANENTLY_FORGET',
-          },
-        }
+        'Permanent memory forgetting requires confirm_permanent_delete=true and confirmation_phrase="PERMANENTLY_FORGET".',
+        { id, required_fields: { confirm_permanent_delete: true, confirmation_phrase: 'PERMANENTLY_FORGET' } }
       );
     }
 
     const expectedVersion =
-      input.expected_version !== undefined
-        ? assertExpectedVersion(input.expected_version)
-        : undefined;
+      input.expected_version !== undefined ? assertExpectedVersion(input.expected_version) : undefined;
 
     return this.executeWriteWithReceipt({
       operation: 'memory_forget',
@@ -1024,60 +842,77 @@ export class PcmService {
       rawInput: input,
       mutate: () => {
         this.assertEntityInNamespace('memories', id, 'Memory');
-        const row = this.db.get('SELECT * FROM memories WHERE id = ? AND namespace_id = ?', [
-          id,
-          this.namespace,
-        ]);
-        if (!row) {
-          throw new PcmError('NOT_FOUND', `Memory "${id}" not found`);
-        }
+        const row = this.db.get('SELECT * FROM memories WHERE id = ? AND namespace_id = ?', [id, this.namespace]);
+        if (!row) throw new PcmError('NOT_FOUND', `Memory "${id}" was not found`);
         const current = mapMemoryRow(row);
         if (expectedVersion !== undefined && current.version !== expectedVersion) {
           throw new PcmError(
             'VERSION_CONFLICT',
-            `Memory "${id}" version conflict: expected_version=${expectedVersion}, actual_version=${current.version}`,
+            `Memory "${id}" version conflict: expected=${expectedVersion}, actual=${current.version}`,
             { id, expected_version: expectedVersion, actual_version: current.version }
           );
         }
 
-        // 1. Delete from search index
-        this.db.run(
-          'DELETE FROM memories_search_index WHERE memory_id = ? AND namespace_id = ?',
-          [id, this.namespace]
-        );
+        // 1. Purge search index
+        this.db.run('DELETE FROM memories_search_index WHERE memory_id = ? AND namespace_id = ?', [id, this.namespace]);
 
-        // 2. Delete from memories table
-        this.db.run('DELETE FROM memories WHERE id = ? AND namespace_id = ?', [
-          id,
-          this.namespace,
-        ]);
+        // 2. Purge active memory record
+        this.db.run('DELETE FROM memories WHERE id = ? AND namespace_id = ?', [id, this.namespace]);
 
-        // 3. Scrub any prior receipt metadata/summaries referencing this memory so zero content remains in receipts
+        // 3. Purge cached idempotency responses containing this memory (precise entity_id + legacy fallback)
         this.db.run(
-          `UPDATE receipts
-           SET summary = '[REDACTED: permanently forgotten memory ' || ? || ']',
-               metadata_json = '{"memory_id":' || json_quote(?) || ',"purged":true}'
+          `DELETE FROM idempotency_keys
            WHERE namespace_id = ?
-             AND (metadata_json LIKE ? OR summary LIKE ?)`,
-          [id, id, this.namespace, `%${id}%`, `%${id}%`]
+             AND (entity_id = ? OR (operation IN ('memory_create', 'memory_update', 'memory_archive') AND instr(response_json, ?) > 0))`,
+          [this.namespace, id, `"id":${JSON.stringify(id)}`]
         );
+
+        // 4. Scrub only exact matching prior receipts (no wildcard LIKE false positives like mem_1 hitting mem_10)
+        const exactJsonNeedle = new RegExp(`(^|[^a-zA-Z0-9._-])${escapeRegExp(id)}([^a-zA-Z0-9._-]|$)`);
+        const candidateReceipts = this.db.all<{ id: string; summary: string; metadata_json: string | null }>(
+          'SELECT id, summary, metadata_json FROM receipts WHERE namespace_id = ? AND operation IN (?, ?, ?)',
+          [this.namespace, 'memory_create', 'memory_update', 'memory_archive']
+        );
+        for (const r of candidateReceipts) {
+          let match = false;
+          if (r.metadata_json) {
+            try {
+              const meta = JSON.parse(r.metadata_json) as Record<string, unknown>;
+              if (meta.memory_id === id || meta.forgotten_memory_id === id) match = true;
+            } catch {
+              if (exactJsonNeedle.test(r.metadata_json)) match = true;
+            }
+          }
+          if (!match && exactJsonNeedle.test(r.summary)) match = true;
+          if (match) {
+            this.db.run(
+              `UPDATE receipts
+               SET summary = ?, metadata_json = ?
+               WHERE id = ? AND namespace_id = ?`,
+              [
+                `[REDACTED: permanently forgotten memory ${id}]`,
+                JSON.stringify({ memory_id: id, purged: true }),
+                r.id,
+                this.namespace,
+              ]
+            );
+          }
+        }
 
         return {
           entity: { forgotten_id: id, purged: true as const },
+          entityId: id,
           taskId: current.task_id,
           projectId: current.project_id,
-          summary: `Permanently forgot memory record ${id} (content and search index purged)`,
-          metadata: {
-            forgotten_memory_id: id,
-            purged: true,
-          },
+          summary: `Permanently forgot memory ${id} (storage, search index, idempotency cache, and receipts purged)`,
+          metadata: { forgotten_memory_id: id, purged: true },
         };
       },
     });
   }
 
   // ==========================================================================
-  // 4. Project Operations (Create, Get, List, Update)
+  // 4. Project Operations
   // ==========================================================================
 
   public projectCreate(rawInput: Record<string, unknown>): MutationResult<ProjectRecord> {
@@ -1089,10 +924,7 @@ export class PcmService {
     const description = assertOptionalString(input.description, 'description', MAX_TEXT_LENGTH);
     const objectives = assertStringArray(input.objectives, 'objectives');
     const constraints = assertStringArray(input.constraints, 'constraints');
-    const status =
-      input.status !== undefined
-        ? assertEnum(input.status, PROJECT_STATUS_VALUES, 'status')
-        : 'active';
+    const status = input.status !== undefined ? assertEnum(input.status, PROJECT_STATUS_VALUES, 'status') : 'active';
     const provenance = this.validateProvenance(input.provenance);
 
     return this.executeWriteWithReceipt({
@@ -1101,14 +933,8 @@ export class PcmService {
       rawInput: input,
       mutate: (now) => {
         const id =
-          input.id !== undefined
-            ? assertNonEmptyString(input.id, 'id', MAX_SHORT_TEXT_LENGTH)
-            : this.newId('proj');
-
-        const existing = this.db.get('SELECT id FROM projects WHERE id = ?', [id]);
-        if (existing) {
-          throw new PcmError('INVALID_INPUT', `Project with id "${id}" already exists`);
-        }
+          input.id !== undefined ? assertNonEmptyString(input.id, 'id', MAX_SHORT_TEXT_LENGTH) : this.newId('proj');
+        this.assertIdAvailable('projects', id);
 
         const record: ProjectRecord = {
           id,
@@ -1123,7 +949,6 @@ export class PcmService {
           created_at: now,
           updated_at: now,
         };
-
         this.db.run(
           `INSERT INTO projects (
             id, namespace_id, name, description, objectives_json, constraints_json,
@@ -1143,9 +968,9 @@ export class PcmService {
             record.updated_at,
           ]
         );
-
         return {
           entity: record,
+          entityId: record.id,
           projectId: record.id,
           summary: `Created project "${record.name}" (${record.id}) v1`,
           stateVersions: { [`project:${record.id}`]: record.version },
@@ -1162,16 +987,9 @@ export class PcmService {
     const id = assertNonEmptyString(input.id, 'id', MAX_SHORT_TEXT_LENGTH);
 
     this.assertEntityInNamespace('projects', id, 'Project');
-    const row = this.db.get('SELECT * FROM projects WHERE id = ? AND namespace_id = ?', [
-      id,
-      this.namespace,
-    ]);
-    if (!row) {
-      throw new PcmError('NOT_FOUND', `Project "${id}" not found`);
-    }
+    const row = this.db.get('SELECT * FROM projects WHERE id = ? AND namespace_id = ?', [id, this.namespace]);
+    if (!row) throw new PcmError('NOT_FOUND', `Project "${id}" was not found`);
     const project = mapProjectRow(row);
-
-    // Projects group task and artifact references without duplicating child content
     const taskRows = this.db.all<{ id: string }>(
       'SELECT id FROM tasks WHERE namespace_id = ? AND project_id = ? ORDER BY created_at ASC',
       [this.namespace, id]
@@ -1180,59 +998,37 @@ export class PcmService {
       'SELECT id FROM artifacts WHERE namespace_id = ? AND project_id = ? ORDER BY created_at ASC',
       [this.namespace, id]
     );
-
-    return {
-      ...project,
-      task_ids: taskRows.map((r) => r.id),
-      artifact_ids: artifactRows.map((r) => r.id),
-    };
+    return { ...project, task_ids: taskRows.map((r) => r.id), artifact_ids: artifactRows.map((r) => r.id) };
   }
 
   public projectList(rawInput: Record<string, unknown> = {}): PaginatedResult<ProjectRecord> {
     const input = assertObject(rawInput, 'project_list');
     assertNoCallerNamespaceSpoofing(input, this.namespace);
     const { limit, offset } = validatePagination(input);
-
-    const status =
-      input.status !== undefined
-        ? assertEnum(input.status, PROJECT_STATUS_VALUES, 'status')
-        : null;
+    const status = input.status !== undefined ? assertEnum(input.status, PROJECT_STATUS_VALUES, 'status') : null;
 
     const whereClauses = ['namespace_id = ?'];
     const params: unknown[] = [this.namespace];
-
     if (status) {
       whereClauses.push('status = ?');
       params.push(status);
     }
-
     const whereSql = whereClauses.join(' AND ');
-    const countRow = this.db.get<{ cnt: number }>(
-      `SELECT COUNT(*) as cnt FROM projects WHERE ${whereSql}`,
-      params
+    const totalCount = Number(
+      this.db.get<{ cnt: number }>(`SELECT COUNT(*) as cnt FROM projects WHERE ${whereSql}`, params)?.cnt ?? 0
     );
-    const totalCount = countRow ? Number(countRow.cnt) : 0;
-
     const rows = this.db.all(
       `SELECT * FROM projects WHERE ${whereSql} ORDER BY updated_at DESC, id ASC LIMIT ? OFFSET ?`,
       [...params, limit, offset]
     );
-
     const items = rows.map(mapProjectRow);
-    return {
-      items,
-      total_count: totalCount,
-      limit,
-      offset,
-      has_more: offset + items.length < totalCount,
-    };
+    return { items, total_count: totalCount, limit, offset, has_more: offset + items.length < totalCount };
   }
 
   public projectUpdate(rawInput: Record<string, unknown>): MutationResult<ProjectRecord> {
     const input = assertObject(rawInput, 'project_update');
     assertNoCallerNamespaceSpoofing(input, this.namespace);
     assertNoSecrets(input, 'project_update');
-
     const id = assertNonEmptyString(input.id, 'id', MAX_SHORT_TEXT_LENGTH);
     const expectedVersion = assertExpectedVersion(input.expected_version);
 
@@ -1242,62 +1038,33 @@ export class PcmService {
       rawInput: input,
       mutate: (now) => {
         this.assertEntityInNamespace('projects', id, 'Project');
-        const row = this.db.get('SELECT * FROM projects WHERE id = ? AND namespace_id = ?', [
-          id,
-          this.namespace,
-        ]);
-        if (!row) {
-          throw new PcmError('NOT_FOUND', `Project "${id}" not found`);
-        }
+        const row = this.db.get('SELECT * FROM projects WHERE id = ? AND namespace_id = ?', [id, this.namespace]);
+        if (!row) throw new PcmError('NOT_FOUND', `Project "${id}" was not found`);
         const current = mapProjectRow(row);
         if (current.version !== expectedVersion) {
           throw new PcmError(
             'VERSION_CONFLICT',
-            `Project "${id}" version conflict: expected_version=${expectedVersion}, actual_version=${current.version}`,
+            `Project "${id}" version conflict: expected=${expectedVersion}, actual=${current.version}`,
             { id, expected_version: expectedVersion, actual_version: current.version }
           );
         }
 
         const updated: ProjectRecord = {
           ...current,
-          name:
-            input.name !== undefined
-              ? assertNonEmptyString(input.name, 'name', MAX_SHORT_TEXT_LENGTH)
-              : current.name,
+          name: input.name !== undefined ? assertNonEmptyString(input.name, 'name', MAX_SHORT_TEXT_LENGTH) : current.name,
           description:
-            input.description !== undefined
-              ? assertOptionalString(input.description, 'description', MAX_TEXT_LENGTH)
-              : current.description,
-          objectives:
-            input.objectives !== undefined
-              ? assertStringArray(input.objectives, 'objectives')
-              : current.objectives,
-          constraints:
-            input.constraints !== undefined
-              ? assertStringArray(input.constraints, 'constraints')
-              : current.constraints,
-          status:
-            input.status !== undefined
-              ? assertEnum(input.status, PROJECT_STATUS_VALUES, 'status')
-              : current.status,
-          provenance:
-            input.provenance !== undefined
-              ? this.validateProvenance(input.provenance)
-              : current.provenance,
+            input.description !== undefined ? assertOptionalString(input.description, 'description', MAX_TEXT_LENGTH) : current.description,
+          objectives: input.objectives !== undefined ? assertStringArray(input.objectives, 'objectives') : current.objectives,
+          constraints: input.constraints !== undefined ? assertStringArray(input.constraints, 'constraints') : current.constraints,
+          status: input.status !== undefined ? assertEnum(input.status, PROJECT_STATUS_VALUES, 'status') : current.status,
+          provenance: input.provenance !== undefined ? this.validateProvenance(input.provenance) : current.provenance,
           version: current.version + 1,
           updated_at: now,
         };
-
         const res = this.db.run(
           `UPDATE projects
-           SET name = ?,
-               description = ?,
-               objectives_json = ?,
-               constraints_json = ?,
-               status = ?,
-               provenance_json = ?,
-               version = ?,
-               updated_at = ?
+           SET name = ?, description = ?, objectives_json = ?, constraints_json = ?,
+               status = ?, provenance_json = ?, version = ?, updated_at = ?
            WHERE id = ? AND namespace_id = ? AND version = ?`,
           [
             updated.name,
@@ -1313,15 +1080,13 @@ export class PcmService {
             expectedVersion,
           ]
         );
-
-        if (res.changes !== 1) {
-          throw new PcmError('VERSION_CONFLICT', `Project "${id}" concurrent update conflict`);
-        }
+        if (res.changes !== 1) throw new PcmError('VERSION_CONFLICT', `Project "${id}" concurrent update conflict`);
 
         return {
           entity: updated,
+          entityId: updated.id,
           projectId: updated.id,
-          summary: `Updated project "${updated.name}" (${updated.id}) to v${updated.version} (status=${updated.status})`,
+          summary: `Updated project "${updated.name}" (${updated.id}) to v${updated.version}`,
           stateVersions: { [`project:${updated.id}`]: updated.version },
         };
       },
@@ -1329,188 +1094,100 @@ export class PcmService {
   }
 
   // ==========================================================================
-  // 5. Task / Task Maxer Operations (Create, Get, List, Update)
+  // 5. Task Maxer Operations
   // ==========================================================================
 
   private normalizeAcceptanceCriteria(raw: unknown): AcceptanceCriterion[] {
-    if (raw === undefined || raw === null) {
-      return [];
-    }
+    if (raw === undefined || raw === null) return [];
     if (!Array.isArray(raw) || raw.length > MAX_ARRAY_ITEMS) {
-      throw new PcmError(
-        'INVALID_INPUT',
-        `acceptance_criteria must be an array of at most ${MAX_ARRAY_ITEMS} items`
-      );
+      throw new PcmError('INVALID_INPUT', `acceptance_criteria must be an array (<= ${MAX_ARRAY_ITEMS})`);
     }
     return raw.map((item, idx) => {
       if (typeof item === 'string') {
-        return {
-          id: `ac_${idx + 1}`,
-          description: assertNonEmptyString(
-            item,
-            `acceptance_criteria[${idx}]`,
-            MAX_SHORT_TEXT_LENGTH
-          ),
-          mandatory: true,
-          met: false,
-        };
+        return { id: `ac_${idx + 1}`, description: assertNonEmptyString(item, `acceptance_criteria[${idx}]`, MAX_SHORT_TEXT_LENGTH), mandatory: true, met: false };
       }
       const obj = assertObject(item, `acceptance_criteria[${idx}]`);
       return {
-        id:
-          obj.id !== undefined
-            ? assertNonEmptyString(obj.id, `acceptance_criteria[${idx}].id`, 128)
-            : `ac_${idx + 1}`,
-        description: assertNonEmptyString(
-          obj.description,
-          `acceptance_criteria[${idx}].description`,
-          MAX_SHORT_TEXT_LENGTH
-        ),
+        id: obj.id !== undefined ? assertNonEmptyString(obj.id, `acceptance_criteria[${idx}].id`, 128) : `ac_${idx + 1}`,
+        description: assertNonEmptyString(obj.description, `acceptance_criteria[${idx}].description`, MAX_SHORT_TEXT_LENGTH),
         mandatory: obj.mandatory !== undefined ? Boolean(obj.mandatory) : true,
         met: obj.met !== undefined ? Boolean(obj.met) : false,
         ...(obj.evidence_ref !== undefined
-          ? {
-              evidence_ref: assertNonEmptyString(
-                obj.evidence_ref,
-                `acceptance_criteria[${idx}].evidence_ref`,
-                MAX_SHORT_TEXT_LENGTH
-              ),
-            }
+          ? { evidence_ref: assertNonEmptyString(obj.evidence_ref, `acceptance_criteria[${idx}].evidence_ref`, MAX_SHORT_TEXT_LENGTH) }
           : {}),
       };
     });
   }
 
   private normalizeAssignments(raw: unknown): TaskAssignment[] {
-    if (raw === undefined || raw === null) {
-      return [];
-    }
+    if (raw === undefined || raw === null) return [];
     if (!Array.isArray(raw) || raw.length > MAX_ARRAY_ITEMS) {
       throw new PcmError('INVALID_INPUT', 'assignments must be an array');
     }
     return raw.map((item, idx) => {
       if (typeof item === 'string') {
-        return {
-          worker_id: assertNonEmptyString(item, `assignments[${idx}]`, 128),
-        };
+        return { worker_id: assertNonEmptyString(item, `assignments[${idx}]`, 128) };
       }
       const obj = assertObject(item, `assignments[${idx}]`);
-      const workerId = obj.worker_id ?? obj.agent_or_worker_id ?? obj.assignee;
       return {
-        worker_id: assertNonEmptyString(workerId, `assignments[${idx}].worker_id`, 128),
-        ...(obj.role !== undefined
-          ? { role: assertNonEmptyString(obj.role, `assignments[${idx}].role`, 128) }
-          : {}),
-        ...(obj.assigned_at !== undefined
-          ? {
-              assigned_at: assertNonEmptyString(
-                obj.assigned_at,
-                `assignments[${idx}].assigned_at`,
-                64
-              ),
-            }
-          : {}),
+        worker_id: assertNonEmptyString(obj.worker_id ?? obj.agent_or_worker_id ?? obj.assignee, `assignments[${idx}].worker_id`, 128),
+        ...(obj.role !== undefined ? { role: assertNonEmptyString(obj.role, `assignments[${idx}].role`, 128) } : {}),
+        ...(obj.assigned_at !== undefined ? { assigned_at: assertNonEmptyString(obj.assigned_at, `assignments[${idx}].assigned_at`, 64) } : {}),
       };
     });
   }
 
   private normalizeOpenQuestions(raw: unknown): TaskOpenQuestion[] {
-    if (raw === undefined || raw === null) {
-      return [];
-    }
+    if (raw === undefined || raw === null) return [];
     if (!Array.isArray(raw) || raw.length > MAX_ARRAY_ITEMS) {
       throw new PcmError('INVALID_INPUT', 'open_questions must be an array');
     }
     return raw.map((item, idx) => {
       if (typeof item === 'string') {
-        return {
-          id: `oq_${idx + 1}`,
-          question: assertNonEmptyString(item, `open_questions[${idx}]`, MAX_SHORT_TEXT_LENGTH),
-          resolved: false,
-        };
+        return { id: `oq_${idx + 1}`, question: assertNonEmptyString(item, `open_questions[${idx}]`, MAX_SHORT_TEXT_LENGTH), resolved: false };
       }
       const obj = assertObject(item, `open_questions[${idx}]`);
       return {
-        id:
-          obj.id !== undefined
-            ? assertNonEmptyString(obj.id, `open_questions[${idx}].id`, 128)
-            : `oq_${idx + 1}`,
-        question: assertNonEmptyString(
-          obj.question,
-          `open_questions[${idx}].question`,
-          MAX_SHORT_TEXT_LENGTH
-        ),
+        id: obj.id !== undefined ? assertNonEmptyString(obj.id, `open_questions[${idx}].id`, 128) : `oq_${idx + 1}`,
+        question: assertNonEmptyString(obj.question, `open_questions[${idx}].question`, MAX_SHORT_TEXT_LENGTH),
         resolved: obj.resolved === true,
         ...(obj.resolution !== undefined && obj.resolution !== null
-          ? {
-              resolution: assertNonEmptyString(
-                obj.resolution,
-                `open_questions[${idx}].resolution`,
-                MAX_SHORT_TEXT_LENGTH
-              ),
-            }
+          ? { resolution: assertNonEmptyString(obj.resolution, `open_questions[${idx}].resolution`, MAX_SHORT_TEXT_LENGTH) }
           : {}),
       };
     });
   }
 
   private normalizeBlockers(raw: unknown): TaskBlocker[] {
-    if (raw === undefined || raw === null) {
-      return [];
-    }
+    if (raw === undefined || raw === null) return [];
     if (!Array.isArray(raw) || raw.length > MAX_ARRAY_ITEMS) {
       throw new PcmError('INVALID_INPUT', 'blockers must be an array');
     }
     return raw.map((item, idx) => {
       if (typeof item === 'string') {
-        return {
-          id: `blk_${idx + 1}`,
-          description: assertNonEmptyString(item, `blockers[${idx}]`, MAX_SHORT_TEXT_LENGTH),
-          resolved: false,
-        };
+        return { id: `blk_${idx + 1}`, description: assertNonEmptyString(item, `blockers[${idx}]`, MAX_SHORT_TEXT_LENGTH), resolved: false };
       }
       const obj = assertObject(item, `blockers[${idx}]`);
       return {
-        id:
-          obj.id !== undefined
-            ? assertNonEmptyString(obj.id, `blockers[${idx}].id`, 128)
-            : `blk_${idx + 1}`,
-        description: assertNonEmptyString(
-          obj.description,
-          `blockers[${idx}].description`,
-          MAX_SHORT_TEXT_LENGTH
-        ),
+        id: obj.id !== undefined ? assertNonEmptyString(obj.id, `blockers[${idx}].id`, 128) : `blk_${idx + 1}`,
+        description: assertNonEmptyString(obj.description, `blockers[${idx}].description`, MAX_SHORT_TEXT_LENGTH),
         resolved: obj.resolved === true,
         ...(obj.resolution !== undefined && obj.resolution !== null
-          ? {
-              resolution: assertNonEmptyString(
-                obj.resolution,
-                `blockers[${idx}].resolution`,
-                MAX_SHORT_TEXT_LENGTH
-              ),
-            }
+          ? { resolution: assertNonEmptyString(obj.resolution, `blockers[${idx}].resolution`, MAX_SHORT_TEXT_LENGTH) }
           : {}),
       };
     });
   }
 
   private validateConfirmedSpec(raw: unknown): Record<string, unknown> | string {
-    if (typeof raw === 'string') {
-      return assertNonEmptyString(raw, 'confirmed_specification', MAX_TEXT_LENGTH);
-    }
+    if (typeof raw === 'string') return assertNonEmptyString(raw, 'confirmed_specification', MAX_TEXT_LENGTH);
     if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
       if (Object.keys(raw as Record<string, unknown>).length === 0) {
-        throw new PcmError(
-          'INVALID_INPUT',
-          'confirmed_specification object must not be empty'
-        );
+        throw new PcmError('INVALID_INPUT', 'confirmed_specification object must not be empty');
       }
       return raw as Record<string, unknown>;
     }
-    throw new PcmError(
-      'INVALID_INPUT',
-      'confirmed_specification is required and must be a non-empty string or object'
-    );
+    throw new PcmError('INVALID_INPUT', 'confirmed_specification must be a non-empty string or object');
   }
 
   public taskCreate(rawInput: Record<string, unknown>): MutationResult<TaskRecord> {
@@ -1520,46 +1197,24 @@ export class PcmService {
 
     const title = assertNonEmptyString(input.title, 'title', MAX_SHORT_TEXT_LENGTH);
     const projectId = assertOptionalString(input.project_id, 'project_id', MAX_SHORT_TEXT_LENGTH);
-    const initialRequestSummary = assertOptionalString(
-      input.initial_request_summary,
-      'initial_request_summary',
-      MAX_TEXT_LENGTH
-    );
+    const initialRequestSummary = assertOptionalString(input.initial_request_summary, 'initial_request_summary', MAX_TEXT_LENGTH);
     const confirmedSpecification = this.validateConfirmedSpec(input.confirmed_specification);
     const constraints = assertStringArray(input.constraints, 'constraints');
     const assumptions = assertStringArray(input.assumptions, 'assumptions');
     const acceptanceCriteria = this.normalizeAcceptanceCriteria(input.acceptance_criteria);
-    const status =
-      input.status !== undefined
-        ? assertEnum(input.status, TASK_STATUS_VALUES, 'status')
-        : 'draft';
-    const priority =
-      input.priority !== undefined
-        ? assertEnum(input.priority, TASK_PRIORITY_VALUES, 'priority')
-        : 'medium';
-    const currentStage = assertOptionalString(
-      input.current_stage,
-      'current_stage',
-      MAX_SHORT_TEXT_LENGTH
-    );
+    const status = input.status !== undefined ? assertEnum(input.status, TASK_STATUS_VALUES, 'status') : 'draft';
+    const priority = input.priority !== undefined ? assertEnum(input.priority, TASK_PRIORITY_VALUES, 'priority') : 'medium';
+    const currentStage = assertOptionalString(input.current_stage, 'current_stage', MAX_SHORT_TEXT_LENGTH);
     const assignments = this.normalizeAssignments(input.assignments);
     const dependencyRefs = assertStringArray(input.dependency_refs, 'dependency_refs');
     const openQuestions = this.normalizeOpenQuestions(input.open_questions);
     const blockers = this.normalizeBlockers(input.blockers);
     const verificationStatus =
-      input.verification_status !== undefined
-        ? assertEnum(input.verification_status, TASK_VERIFICATION_VALUES, 'verification_status')
-        : 'not_started';
+      input.verification_status !== undefined ? assertEnum(input.verification_status, TASK_VERIFICATION_VALUES, 'verification_status') : 'not_started';
     const provenance = this.validateProvenance(input.provenance);
 
     if (status === 'completed') {
-      validateTaskStatusTransition(
-        'active',
-        'completed',
-        verificationStatus,
-        acceptanceCriteria,
-        blockers
-      );
+      validateTaskStatusTransition('active', 'completed', verificationStatus, acceptanceCriteria, blockers);
     }
 
     return this.executeWriteWithReceipt({
@@ -1567,19 +1222,9 @@ export class PcmService {
       eventType: 'task.created',
       rawInput: input,
       mutate: (now) => {
-        if (projectId) {
-          this.assertEntityInNamespace('projects', projectId, 'Project');
-        }
-
-        const id =
-          input.id !== undefined
-            ? assertNonEmptyString(input.id, 'id', MAX_SHORT_TEXT_LENGTH)
-            : this.newId('task');
-
-        const existing = this.db.get('SELECT id FROM tasks WHERE id = ?', [id]);
-        if (existing) {
-          throw new PcmError('INVALID_INPUT', `Task with id "${id}" already exists`);
-        }
+        if (projectId) this.assertEntityInNamespace('projects', projectId, 'Project');
+        const id = input.id !== undefined ? assertNonEmptyString(input.id, 'id', MAX_SHORT_TEXT_LENGTH) : this.newId('task');
+        this.assertIdAvailable('tasks', id);
 
         const record: TaskRecord = {
           id,
@@ -1604,15 +1249,13 @@ export class PcmService {
           created_at: now,
           updated_at: now,
         };
-
         this.db.run(
           `INSERT INTO tasks (
             id, namespace_id, project_id, title, initial_request_summary,
             confirmed_specification_json, constraints_json, assumptions_json,
             acceptance_criteria_json, status, priority, current_stage,
             assignments_json, dependency_refs_json, open_questions_json,
-            blockers_json, verification_status, version, provenance_json,
-            created_at, updated_at
+            blockers_json, verification_status, version, provenance_json, created_at, updated_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             record.id,
@@ -1638,9 +1281,9 @@ export class PcmService {
             record.updated_at,
           ]
         );
-
         return {
           entity: record,
+          entityId: record.id,
           taskId: record.id,
           projectId: record.project_id,
           summary: `Created task "${record.title}" (${record.id}) v1 [status=${record.status}]`,
@@ -1654,15 +1297,9 @@ export class PcmService {
     const input = assertObject(rawInput, 'task_get');
     assertNoCallerNamespaceSpoofing(input, this.namespace);
     const id = assertNonEmptyString(input.id, 'id', MAX_SHORT_TEXT_LENGTH);
-
     this.assertEntityInNamespace('tasks', id, 'Task');
-    const row = this.db.get('SELECT * FROM tasks WHERE id = ? AND namespace_id = ?', [
-      id,
-      this.namespace,
-    ]);
-    if (!row) {
-      throw new PcmError('NOT_FOUND', `Task "${id}" not found`);
-    }
+    const row = this.db.get('SELECT * FROM tasks WHERE id = ? AND namespace_id = ?', [id, this.namespace]);
+    if (!row) throw new PcmError('NOT_FOUND', `Task "${id}" was not found`);
     return mapTaskRow(row);
   }
 
@@ -1670,18 +1307,12 @@ export class PcmService {
     const input = assertObject(rawInput, 'task_list');
     assertNoCallerNamespaceSpoofing(input, this.namespace);
     const { limit, offset } = validatePagination(input);
-
     const projectId = assertOptionalString(input.project_id, 'project_id', MAX_SHORT_TEXT_LENGTH);
-    const status =
-      input.status !== undefined ? assertEnum(input.status, TASK_STATUS_VALUES, 'status') : null;
-    const priority =
-      input.priority !== undefined
-        ? assertEnum(input.priority, TASK_PRIORITY_VALUES, 'priority')
-        : null;
+    const status = input.status !== undefined ? assertEnum(input.status, TASK_STATUS_VALUES, 'status') : null;
+    const priority = input.priority !== undefined ? assertEnum(input.priority, TASK_PRIORITY_VALUES, 'priority') : null;
 
     const whereClauses = ['namespace_id = ?'];
     const params: unknown[] = [this.namespace];
-
     if (projectId) {
       whereClauses.push('project_id = ?');
       params.push(projectId);
@@ -1694,34 +1325,22 @@ export class PcmService {
       whereClauses.push('priority = ?');
       params.push(priority);
     }
-
     const whereSql = whereClauses.join(' AND ');
-    const countRow = this.db.get<{ cnt: number }>(
-      `SELECT COUNT(*) as cnt FROM tasks WHERE ${whereSql}`,
-      params
+    const totalCount = Number(
+      this.db.get<{ cnt: number }>(`SELECT COUNT(*) as cnt FROM tasks WHERE ${whereSql}`, params)?.cnt ?? 0
     );
-    const totalCount = countRow ? Number(countRow.cnt) : 0;
-
     const rows = this.db.all(
       `SELECT * FROM tasks WHERE ${whereSql} ORDER BY updated_at DESC, id ASC LIMIT ? OFFSET ?`,
       [...params, limit, offset]
     );
-
     const items = rows.map(mapTaskRow);
-    return {
-      items,
-      total_count: totalCount,
-      limit,
-      offset,
-      has_more: offset + items.length < totalCount,
-    };
+    return { items, total_count: totalCount, limit, offset, has_more: offset + items.length < totalCount };
   }
 
   public taskUpdate(rawInput: Record<string, unknown>): MutationResult<TaskRecord> {
     const input = assertObject(rawInput, 'task_update');
     assertNoCallerNamespaceSpoofing(input, this.namespace);
     assertNoSecrets(input, 'task_update');
-
     const id = assertNonEmptyString(input.id, 'id', MAX_SHORT_TEXT_LENGTH);
     const expectedVersion = assertExpectedVersion(input.expected_version);
 
@@ -1731,46 +1350,34 @@ export class PcmService {
       rawInput: input,
       mutate: (now) => {
         this.assertEntityInNamespace('tasks', id, 'Task');
-        const row = this.db.get('SELECT * FROM tasks WHERE id = ? AND namespace_id = ?', [
-          id,
-          this.namespace,
-        ]);
-        if (!row) {
-          throw new PcmError('NOT_FOUND', `Task "${id}" not found`);
-        }
+        const row = this.db.get('SELECT * FROM tasks WHERE id = ? AND namespace_id = ?', [id, this.namespace]);
+        if (!row) throw new PcmError('NOT_FOUND', `Task "${id}" was not found`);
         const current = mapTaskRow(row);
         if (current.version !== expectedVersion) {
           throw new PcmError(
             'VERSION_CONFLICT',
-            `Task "${id}" version conflict: expected_version=${expectedVersion}, actual_version=${current.version}`,
+            `Task "${id}" version conflict: expected=${expectedVersion}, actual=${current.version}`,
             { id, expected_version: expectedVersion, actual_version: current.version }
           );
         }
 
         const nextProjectId =
-          input.project_id !== undefined
-            ? assertOptionalString(input.project_id, 'project_id', MAX_SHORT_TEXT_LENGTH)
-            : current.project_id;
-        if (nextProjectId) {
-          this.assertEntityInNamespace('projects', nextProjectId, 'Project');
-        }
+          input.project_id !== undefined ? assertOptionalString(input.project_id, 'project_id', MAX_SHORT_TEXT_LENGTH) : current.project_id;
+        if (nextProjectId) this.assertEntityInNamespace('projects', nextProjectId, 'Project');
 
         const nextAcceptanceCriteria =
-          input.acceptance_criteria !== undefined
-            ? this.normalizeAcceptanceCriteria(input.acceptance_criteria)
-            : current.acceptance_criteria;
+          input.acceptance_criteria !== undefined ? this.normalizeAcceptanceCriteria(input.acceptance_criteria) : current.acceptance_criteria;
 
-        // Rule: Never silently discard blockers, dependencies, or unresolved questions.
         let nextBlockers = current.blockers;
         if (input.blockers !== undefined) {
           nextBlockers = this.normalizeBlockers(input.blockers);
-          const nextBlockerMap = new Map(nextBlockers.map((b) => [b.id, b]));
-          for (const existingBlocker of current.blockers) {
-            if (!existingBlocker.resolved && !nextBlockerMap.has(existingBlocker.id)) {
+          const nextMap = new Map(nextBlockers.map((b) => [b.id, b]));
+          for (const b of current.blockers) {
+            if (!b.resolved && !nextMap.has(b.id)) {
               throw new PcmError(
                 'INVALID_INPUT',
-                `Cannot silently discard unresolved blocker "${existingBlocker.id}". Resolve it explicitly (resolved=true) rather than omitting it.`,
-                { blocker_id: existingBlocker.id, reason: 'UNRESOLVED_BLOCKER_DISCARDED' }
+                `Cannot silently discard unresolved blocker "${b.id}". Resolve it explicitly (resolved=true).`,
+                { blocker_id: b.id, reason: 'UNRESOLVED_BLOCKER_DISCARDED' }
               );
             }
           }
@@ -1779,13 +1386,13 @@ export class PcmService {
         let nextOpenQuestions = current.open_questions;
         if (input.open_questions !== undefined) {
           nextOpenQuestions = this.normalizeOpenQuestions(input.open_questions);
-          const nextQuestionMap = new Map(nextOpenQuestions.map((q) => [q.id, q]));
-          for (const existingQ of current.open_questions) {
-            if (!existingQ.resolved && !nextQuestionMap.has(existingQ.id)) {
+          const nextMap = new Map(nextOpenQuestions.map((q) => [q.id, q]));
+          for (const q of current.open_questions) {
+            if (!q.resolved && !nextMap.has(q.id)) {
               throw new PcmError(
                 'INVALID_INPUT',
-                `Cannot silently discard unresolved open question "${existingQ.id}". Mark resolved=true with a resolution rather than omitting it.`,
-                { question_id: existingQ.id, reason: 'UNRESOLVED_QUESTION_DISCARDED' }
+                `Cannot silently discard unresolved open question "${q.id}". Mark resolved=true.`,
+                { question_id: q.id, reason: 'UNRESOLVED_QUESTION_DISCARDED' }
               );
             }
           }
@@ -1795,113 +1402,60 @@ export class PcmService {
         if (input.dependency_refs !== undefined) {
           nextDependencyRefs = assertStringArray(input.dependency_refs, 'dependency_refs');
           if (input.allow_dependency_removal !== true) {
-            const nextDepSet = new Set(nextDependencyRefs);
-            for (const existingDep of current.dependency_refs) {
-              if (!nextDepSet.has(existingDep)) {
+            const nextSet = new Set(nextDependencyRefs);
+            for (const dep of current.dependency_refs) {
+              if (!nextSet.has(dep)) {
                 throw new PcmError(
                   'INVALID_INPUT',
-                  `Cannot silently discard dependency "${existingDep}" without explicit allow_dependency_removal=true`,
-                  { dependency_ref: existingDep, reason: 'DEPENDENCY_DISCARDED' }
+                  `Cannot silently discard dependency "${dep}" without allow_dependency_removal=true`,
+                  { dependency_ref: dep, reason: 'DEPENDENCY_DISCARDED' }
                 );
               }
             }
           }
         }
 
-        const nextStatus =
-          input.status !== undefined
-            ? assertEnum(input.status, TASK_STATUS_VALUES, 'status')
-            : current.status;
+        const nextStatus = input.status !== undefined ? assertEnum(input.status, TASK_STATUS_VALUES, 'status') : current.status;
         const nextVerificationStatus =
           input.verification_status !== undefined
-            ? assertEnum(
-                input.verification_status,
-                TASK_VERIFICATION_VALUES,
-                'verification_status'
-              )
+            ? assertEnum(input.verification_status, TASK_VERIFICATION_VALUES, 'verification_status')
             : current.verification_status;
-
-        validateTaskStatusTransition(
-          current.status,
-          nextStatus,
-          nextVerificationStatus,
-          nextAcceptanceCriteria,
-          nextBlockers
-        );
+        validateTaskStatusTransition(current.status, nextStatus, nextVerificationStatus, nextAcceptanceCriteria, nextBlockers);
 
         const updated: TaskRecord = {
           ...current,
           project_id: nextProjectId,
-          title:
-            input.title !== undefined
-              ? assertNonEmptyString(input.title, 'title', MAX_SHORT_TEXT_LENGTH)
-              : current.title,
+          title: input.title !== undefined ? assertNonEmptyString(input.title, 'title', MAX_SHORT_TEXT_LENGTH) : current.title,
           initial_request_summary:
             input.initial_request_summary !== undefined
-              ? assertOptionalString(
-                  input.initial_request_summary,
-                  'initial_request_summary',
-                  MAX_TEXT_LENGTH
-                )
+              ? assertOptionalString(input.initial_request_summary, 'initial_request_summary', MAX_TEXT_LENGTH)
               : current.initial_request_summary,
           confirmed_specification:
-            input.confirmed_specification !== undefined
-              ? this.validateConfirmedSpec(input.confirmed_specification)
-              : current.confirmed_specification,
-          constraints:
-            input.constraints !== undefined
-              ? assertStringArray(input.constraints, 'constraints')
-              : current.constraints,
-          assumptions:
-            input.assumptions !== undefined
-              ? assertStringArray(input.assumptions, 'assumptions')
-              : current.assumptions,
+            input.confirmed_specification !== undefined ? this.validateConfirmedSpec(input.confirmed_specification) : current.confirmed_specification,
+          constraints: input.constraints !== undefined ? assertStringArray(input.constraints, 'constraints') : current.constraints,
+          assumptions: input.assumptions !== undefined ? assertStringArray(input.assumptions, 'assumptions') : current.assumptions,
           acceptance_criteria: nextAcceptanceCriteria,
           status: nextStatus,
-          priority:
-            input.priority !== undefined
-              ? assertEnum(input.priority, TASK_PRIORITY_VALUES, 'priority')
-              : current.priority,
+          priority: input.priority !== undefined ? assertEnum(input.priority, TASK_PRIORITY_VALUES, 'priority') : current.priority,
           current_stage:
-            input.current_stage !== undefined
-              ? assertOptionalString(input.current_stage, 'current_stage', MAX_SHORT_TEXT_LENGTH)
-              : current.current_stage,
-          assignments:
-            input.assignments !== undefined
-              ? this.normalizeAssignments(input.assignments)
-              : current.assignments,
+            input.current_stage !== undefined ? assertOptionalString(input.current_stage, 'current_stage', MAX_SHORT_TEXT_LENGTH) : current.current_stage,
+          assignments: input.assignments !== undefined ? this.normalizeAssignments(input.assignments) : current.assignments,
           dependency_refs: nextDependencyRefs,
           open_questions: nextOpenQuestions,
           blockers: nextBlockers,
           verification_status: nextVerificationStatus,
-          provenance:
-            input.provenance !== undefined
-              ? this.validateProvenance(input.provenance)
-              : current.provenance,
+          provenance: input.provenance !== undefined ? this.validateProvenance(input.provenance) : current.provenance,
           version: current.version + 1,
           updated_at: now,
         };
 
         const res = this.db.run(
           `UPDATE tasks
-           SET project_id = ?,
-               title = ?,
-               initial_request_summary = ?,
-               confirmed_specification_json = ?,
-               constraints_json = ?,
-               assumptions_json = ?,
-               acceptance_criteria_json = ?,
-               status = ?,
-               priority = ?,
-               current_stage = ?,
-               assignments_json = ?,
-               dependency_refs_json = ?,
-               open_questions_json = ?,
-               blockers_json = ?,
-               verification_status = ?,
-               provenance_json = ?,
-               version = ?,
-               updated_at = ?
+           SET project_id = ?, title = ?, initial_request_summary = ?, confirmed_specification_json = ?,
+               constraints_json = ?, assumptions_json = ?, acceptance_criteria_json = ?, status = ?,
+               priority = ?, current_stage = ?, assignments_json = ?, dependency_refs_json = ?,
+               open_questions_json = ?, blockers_json = ?, verification_status = ?, provenance_json = ?,
+               version = ?, updated_at = ?
            WHERE id = ? AND namespace_id = ? AND version = ?`,
           [
             updated.project_id,
@@ -1927,16 +1481,14 @@ export class PcmService {
             expectedVersion,
           ]
         );
-
-        if (res.changes !== 1) {
-          throw new PcmError('VERSION_CONFLICT', `Task "${id}" concurrent update conflict`);
-        }
+        if (res.changes !== 1) throw new PcmError('VERSION_CONFLICT', `Task "${id}" concurrent update conflict`);
 
         return {
           entity: updated,
+          entityId: updated.id,
           taskId: updated.id,
           projectId: updated.project_id,
-          summary: `Updated task "${updated.title}" (${updated.id}) v${current.version}->v${updated.version} [status=${current.status}->${updated.status}, verification=${updated.verification_status}]`,
+          summary: `Updated task "${updated.title}" (${updated.id}) v${current.version}->v${updated.version} [${current.status}->${updated.status}]`,
           stateVersions: { [`task:${updated.id}`]: updated.version },
         };
       },
@@ -1944,89 +1496,41 @@ export class PcmService {
   }
 
   // ==========================================================================
-  // 6. Structured Decisions (Append, List)
+  // 6. Decisions
   // ==========================================================================
 
   public decisionAppend(rawInput: Record<string, unknown>): MutationResult<DecisionRecord> {
     const input = assertObject(rawInput, 'decision_append');
     assertNoCallerNamespaceSpoofing(input, this.namespace);
     assertNoSecrets(input, 'decision_append');
-
     const taskId = assertNonEmptyString(input.task_id, 'task_id', MAX_SHORT_TEXT_LENGTH);
-    const stateVersionObserved = assertExpectedVersion(
-      input.state_version_observed,
-      'state_version_observed'
-    );
-    if (stateVersionObserved < 1) {
-      throw new PcmError('INVALID_INPUT', 'state_version_observed must be >= 1');
-    }
+    const stateVersionObserved = assertExpectedVersion(input.state_version_observed, 'state_version_observed');
+    if (stateVersionObserved < 1) throw new PcmError('INVALID_INPUT', 'state_version_observed must be >= 1');
     const objective = assertNonEmptyString(input.objective, 'objective', MAX_TEXT_LENGTH);
-
     if (!Array.isArray(input.options) || input.options.length === 0 || input.options.length > 50) {
       throw new PcmError('INVALID_INPUT', 'options must be a non-empty array (1..50 items)');
     }
-
     const optionIds = new Set<string>();
     const options: DecisionOption[] = input.options.map((rawOpt, idx) => {
       const opt = assertObject(rawOpt, `options[${idx}]`);
       const optionId = assertNonEmptyString(opt.option_id, `options[${idx}].option_id`, 128);
-      if (optionIds.has(optionId)) {
-        throw new PcmError('INVALID_INPUT', `Duplicate option_id "${optionId}" in decision options`);
-      }
+      if (optionIds.has(optionId)) throw new PcmError('INVALID_INPUT', `Duplicate option_id "${optionId}"`);
       optionIds.add(optionId);
-
-      const description = assertNonEmptyString(
-        opt.description,
-        `options[${idx}].description`,
-        MAX_TEXT_LENGTH
-      );
-      const selectionProbability = assertUnitInterval(
-        opt.selection_probability,
-        `options[${idx}].selection_probability`
-      );
-      const suitabilityScore = assertUnitInterval(
-        opt.suitability_score,
-        `options[${idx}].suitability_score`
-      );
-      const routeStatus = assertOptionalString(
-        opt.route_status,
-        `options[${idx}].route_status`,
-        128
-      );
-      const evidenceRefs = assertStringArray(
-        opt.evidence_refs,
-        `options[${idx}].evidence_refs`
-      );
-
-      // Never invent scores or evidence: preserve null when omitted
       return {
         option_id: optionId,
-        description,
-        selection_probability: selectionProbability,
-        suitability_score: suitabilityScore,
-        route_status: routeStatus,
-        evidence_refs: evidenceRefs,
+        description: assertNonEmptyString(opt.description, `options[${idx}].description`, MAX_TEXT_LENGTH),
+        selection_probability: assertUnitInterval(opt.selection_probability, `options[${idx}].selection_probability`),
+        suitability_score: assertUnitInterval(opt.suitability_score, `options[${idx}].suitability_score`),
+        route_status: assertOptionalString(opt.route_status, `options[${idx}].route_status`, 128),
+        evidence_refs: assertStringArray(opt.evidence_refs, `options[${idx}].evidence_refs`),
       };
     });
-
     const chosenOption = assertNonEmptyString(input.chosen_option, 'chosen_option', 128);
     if (!optionIds.has(chosenOption)) {
-      throw new PcmError(
-        'INVALID_INPUT',
-        `chosen_option "${chosenOption}" must match one of the provided options[].option_id`,
-        { chosen_option: chosenOption, available_option_ids: Array.from(optionIds) }
-      );
+      throw new PcmError('INVALID_INPUT', `chosen_option "${chosenOption}" must match options[].option_id`);
     }
-
-    const selectionBasis = assertOptionalString(
-      input.selection_basis,
-      'selection_basis',
-      MAX_TEXT_LENGTH
-    );
-    const assessmentConfidence = assertUnitInterval(
-      input.assessment_confidence,
-      'assessment_confidence'
-    );
+    const selectionBasis = assertOptionalString(input.selection_basis, 'selection_basis', MAX_TEXT_LENGTH);
+    const assessmentConfidence = assertUnitInterval(input.assessment_confidence, 'assessment_confidence');
     const escalation = assertOptionalString(input.escalation, 'escalation', MAX_TEXT_LENGTH);
     const evidenceRefs = assertStringArray(input.evidence_refs, 'evidence_refs');
     const provenance = this.validateProvenance(input.provenance);
@@ -2037,15 +1541,9 @@ export class PcmService {
       rawInput: input,
       mutate: (now) => {
         this.assertEntityInNamespace('tasks', taskId, 'Task');
-        const taskRow = this.db.get<{ project_id: string | null; version: number }>(
-          'SELECT project_id, version FROM tasks WHERE id = ? AND namespace_id = ?',
-          [taskId, this.namespace]
-        );
-
-        const id =
-          input.id !== undefined
-            ? assertNonEmptyString(input.id, 'id', MAX_SHORT_TEXT_LENGTH)
-            : this.newId('dec');
+        const taskRow = this.db.get<{ project_id: string | null }>('SELECT project_id FROM tasks WHERE id = ? AND namespace_id = ?', [taskId, this.namespace]);
+        const id = input.id !== undefined ? assertNonEmptyString(input.id, 'id', MAX_SHORT_TEXT_LENGTH) : this.newId('dec');
+        this.assertIdAvailable('decisions', id);
 
         const record: DecisionRecord = {
           id,
@@ -2062,12 +1560,11 @@ export class PcmService {
           provenance,
           created_at: now,
         };
-
         this.db.run(
           `INSERT INTO decisions (
-            id, namespace_id, task_id, state_version_observed, objective,
-            options_json, chosen_option, selection_basis, assessment_confidence,
-            escalation, evidence_refs_json, provenance_json, created_at
+            id, namespace_id, task_id, state_version_observed, objective, options_json,
+            chosen_option, selection_basis, assessment_confidence, escalation,
+            evidence_refs_json, provenance_json, created_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             record.id,
@@ -2085,16 +1582,14 @@ export class PcmService {
             record.created_at,
           ]
         );
-
         return {
           entity: record,
+          entityId: record.id,
           taskId: record.task_id,
           projectId: taskRow?.project_id ?? null,
-          summary: `Recorded decision ${record.id} for task ${record.task_id}: chose "${record.chosen_option}"`,
+          summary: `Recorded decision ${record.id} for task ${record.task_id}: "${record.chosen_option}"`,
           evidenceRefs: record.evidence_refs,
-          stateVersions: {
-            [`task:${record.task_id}:observed`]: record.state_version_observed,
-          },
+          stateVersions: { [`task:${record.task_id}:observed`]: record.state_version_observed },
         };
       },
     });
@@ -2105,103 +1600,59 @@ export class PcmService {
     assertNoCallerNamespaceSpoofing(input, this.namespace);
     const { limit, offset } = validatePagination(input);
     const taskId = assertNonEmptyString(input.task_id, 'task_id', MAX_SHORT_TEXT_LENGTH);
-
     this.assertEntityInNamespace('tasks', taskId, 'Task');
 
-    const countRow = this.db.get<{ cnt: number }>(
-      'SELECT COUNT(*) as cnt FROM decisions WHERE namespace_id = ? AND task_id = ?',
-      [this.namespace, taskId]
+    const totalCount = Number(
+      this.db.get<{ cnt: number }>('SELECT COUNT(*) as cnt FROM decisions WHERE namespace_id = ? AND task_id = ?', [this.namespace, taskId])?.cnt ?? 0
     );
-    const totalCount = countRow ? Number(countRow.cnt) : 0;
-
     const rows = this.db.all(
-      `SELECT * FROM decisions
-       WHERE namespace_id = ? AND task_id = ?
-       ORDER BY created_at DESC, id ASC
-       LIMIT ? OFFSET ?`,
+      'SELECT * FROM decisions WHERE namespace_id = ? AND task_id = ? ORDER BY created_at DESC, id ASC LIMIT ? OFFSET ?',
       [this.namespace, taskId, limit, offset]
     );
-
     const items = rows.map(mapDecisionRow);
-    return {
-      items,
-      total_count: totalCount,
-      limit,
-      offset,
-      has_more: offset + items.length < totalCount,
-    };
+    return { items, total_count: totalCount, limit, offset, has_more: offset + items.length < totalCount };
   }
 
   // ==========================================================================
-  // 7. Artifacts (Register, List)
+  // 7. Artifacts
   // ==========================================================================
 
   public artifactRegister(rawInput: Record<string, unknown>): MutationResult<ArtifactRecord> {
     const input = assertObject(rawInput, 'artifact_register');
     assertNoCallerNamespaceSpoofing(input, this.namespace);
     assertNoSecrets(input, 'artifact_register');
-
     const taskId = assertOptionalString(input.task_id, 'task_id', MAX_SHORT_TEXT_LENGTH);
     const projectId = assertOptionalString(input.project_id, 'project_id', MAX_SHORT_TEXT_LENGTH);
     if (!taskId && !projectId) {
-      throw new PcmError(
-        'INVALID_INPUT',
-        'Artifact registration requires at least one of task_id or project_id'
-      );
+      throw new PcmError('INVALID_INPUT', 'Artifact registration requires task_id or project_id');
     }
-
     const name = assertNonEmptyString(input.name, 'name', MAX_SHORT_TEXT_LENGTH);
     const description = assertOptionalString(input.description, 'description', MAX_TEXT_LENGTH);
     const type = assertNonEmptyString(input.type, 'type', 128);
-    const rawRef = assertNonEmptyString(
-      input.relative_path_or_external_reference,
-      'relative_path_or_external_reference',
-      MAX_POINTER_TEXT_LENGTH
-    );
-
-    const { normalizedRef } = validateArtifactReference(rawRef, this.config.artifactRoot);
-
+    const rawRef = assertNonEmptyString(input.relative_path_or_external_reference, 'relative_path_or_external_reference', MAX_POINTER_TEXT_LENGTH);
+    const { normalizedRef } = validateArtifactReference(rawRef, this.artifactRootForNamespace);
     const mimeType = assertOptionalString(input.mime_type, 'mime_type', 128);
     let sizeBytes: number | null = null;
     if (input.size_bytes !== undefined && input.size_bytes !== null) {
-      if (
-        typeof input.size_bytes !== 'number' ||
-        !Number.isInteger(input.size_bytes) ||
-        input.size_bytes < 0
-      ) {
+      if (typeof input.size_bytes !== 'number' || !Number.isInteger(input.size_bytes) || input.size_bytes < 0) {
         throw new PcmError('INVALID_INPUT', 'size_bytes must be a non-negative integer');
       }
       sizeBytes = input.size_bytes;
     }
     const checksum = assertOptionalString(input.checksum, 'checksum', 256);
     const provenance = this.validateProvenance(input.provenance);
-
-    // Rule: Registration is not verification. Default to 'unverified'.
     const verificationStatus =
-      input.verification_status !== undefined
-        ? assertEnum(
-            input.verification_status,
-            ARTIFACT_VERIFICATION_VALUES,
-            'verification_status'
-          )
-        : 'unverified';
+      input.verification_status !== undefined ? assertEnum(input.verification_status, ARTIFACT_VERIFICATION_VALUES, 'verification_status') : 'unverified';
 
     return this.executeWriteWithReceipt({
       operation: 'artifact_register',
       eventType: 'artifact.registered',
       rawInput: input,
       mutate: (now) => {
-        if (taskId) {
-          this.assertEntityInNamespace('tasks', taskId, 'Task');
-        }
-        if (projectId) {
-          this.assertEntityInNamespace('projects', projectId, 'Project');
-        }
-
-        const id =
-          input.id !== undefined
-            ? assertNonEmptyString(input.id, 'id', MAX_SHORT_TEXT_LENGTH)
-            : this.newId('art');
+        if (taskId) this.assertEntityInNamespace('tasks', taskId, 'Task');
+        if (projectId) this.assertEntityInNamespace('projects', projectId, 'Project');
+        const id = input.id !== undefined ? assertNonEmptyString(input.id, 'id', MAX_SHORT_TEXT_LENGTH) : this.newId('art');
+        this.assertIdAvailable('artifacts', id);
 
         const record: ArtifactRecord = {
           id,
@@ -2219,7 +1670,6 @@ export class PcmService {
           verification_status: verificationStatus,
           created_at: now,
         };
-
         this.db.run(
           `INSERT INTO artifacts (
             id, namespace_id, task_id, project_id, name, description, type,
@@ -2243,12 +1693,12 @@ export class PcmService {
             record.created_at,
           ]
         );
-
         return {
           entity: record,
+          entityId: record.id,
           taskId: record.task_id,
           projectId: record.project_id,
-          summary: `Registered artifact "${record.name}" (${record.id}) [verification_status=${record.verification_status}]`,
+          summary: `Registered artifact "${record.name}" (${record.id}) [${record.verification_status}]`,
           artifactRefs: [record.id],
         };
       },
@@ -2259,13 +1709,11 @@ export class PcmService {
     const input = assertObject(rawInput, 'artifact_list');
     assertNoCallerNamespaceSpoofing(input, this.namespace);
     const { limit, offset } = validatePagination(input);
-
     const taskId = assertOptionalString(input.task_id, 'task_id', MAX_SHORT_TEXT_LENGTH);
     const projectId = assertOptionalString(input.project_id, 'project_id', MAX_SHORT_TEXT_LENGTH);
 
     const whereClauses = ['namespace_id = ?'];
     const params: unknown[] = [this.namespace];
-
     if (taskId) {
       whereClauses.push('task_id = ?');
       params.push(taskId);
@@ -2274,62 +1722,33 @@ export class PcmService {
       whereClauses.push('project_id = ?');
       params.push(projectId);
     }
-
     const whereSql = whereClauses.join(' AND ');
-    const countRow = this.db.get<{ cnt: number }>(
-      `SELECT COUNT(*) as cnt FROM artifacts WHERE ${whereSql}`,
-      params
+    const totalCount = Number(
+      this.db.get<{ cnt: number }>(`SELECT COUNT(*) as cnt FROM artifacts WHERE ${whereSql}`, params)?.cnt ?? 0
     );
-    const totalCount = countRow ? Number(countRow.cnt) : 0;
-
     const rows = this.db.all(
       `SELECT * FROM artifacts WHERE ${whereSql} ORDER BY created_at DESC, id ASC LIMIT ? OFFSET ?`,
       [...params, limit, offset]
     );
-
     const items = rows.map(mapArtifactRow);
-    return {
-      items,
-      total_count: totalCount,
-      limit,
-      offset,
-      has_more: offset + items.length < totalCount,
-    };
+    return { items, total_count: totalCount, limit, offset, has_more: offset + items.length < totalCount };
   }
 
   // ==========================================================================
-  // 8. Runtime Routes (Append, List)
+  // 8. Runtime Routes
   // ==========================================================================
 
-  public runtimeRouteAppend(
-    rawInput: Record<string, unknown>
-  ): MutationResult<RuntimeRouteRecord> {
+  public runtimeRouteAppend(rawInput: Record<string, unknown>): MutationResult<RuntimeRouteRecord> {
     const input = assertObject(rawInput, 'runtime_route_append');
     assertNoCallerNamespaceSpoofing(input, this.namespace);
     assertNoSecrets(input, 'runtime_route_append');
-
     const taskId = assertNonEmptyString(input.task_id, 'task_id', MAX_SHORT_TEXT_LENGTH);
-    const routeSummary = assertNonEmptyString(
-      input.route_summary,
-      'route_summary',
-      MAX_TEXT_LENGTH
-    );
+    const routeSummary = assertNonEmptyString(input.route_summary, 'route_summary', MAX_TEXT_LENGTH);
     const status = assertEnum(input.status, RUNTIME_ROUTE_STATUS_VALUES, 'status');
-    const assessmentConfidence = assertUnitInterval(
-      input.assessment_confidence,
-      'assessment_confidence'
-    );
-    const selectionProbability = assertUnitInterval(
-      input.selection_probability,
-      'selection_probability'
-    );
+    const assessmentConfidence = assertUnitInterval(input.assessment_confidence, 'assessment_confidence');
+    const selectionProbability = assertUnitInterval(input.selection_probability, 'selection_probability');
     const suitabilityScore = assertUnitInterval(input.suitability_score, 'suitability_score');
-    const observations = assertStringArray(
-      input.observations,
-      'observations',
-      MAX_ARRAY_ITEMS,
-      MAX_TEXT_LENGTH
-    );
+    const observations = assertStringArray(input.observations, 'observations', MAX_ARRAY_ITEMS, MAX_TEXT_LENGTH);
     const evidenceRefs = assertStringArray(input.evidence_refs, 'evidence_refs');
     const nextAction = assertOptionalString(input.next_action, 'next_action', MAX_TEXT_LENGTH);
 
@@ -2339,15 +1758,9 @@ export class PcmService {
       rawInput: input,
       mutate: (now) => {
         this.assertEntityInNamespace('tasks', taskId, 'Task');
-        const taskRow = this.db.get<{ project_id: string | null }>(
-          'SELECT project_id FROM tasks WHERE id = ? AND namespace_id = ?',
-          [taskId, this.namespace]
-        );
-
-        const id =
-          input.id !== undefined
-            ? assertNonEmptyString(input.id, 'id', MAX_SHORT_TEXT_LENGTH)
-            : this.newId('route');
+        const taskRow = this.db.get<{ project_id: string | null }>('SELECT project_id FROM tasks WHERE id = ? AND namespace_id = ?', [taskId, this.namespace]);
+        const id = input.id !== undefined ? assertNonEmptyString(input.id, 'id', MAX_SHORT_TEXT_LENGTH) : this.newId('route');
+        this.assertIdAvailable('runtime_routes', id);
 
         const record: RuntimeRouteRecord = {
           id,
@@ -2363,7 +1776,6 @@ export class PcmService {
           next_action: nextAction,
           created_at: now,
         };
-
         this.db.run(
           `INSERT INTO runtime_routes (
             id, namespace_id, task_id, route_summary, status,
@@ -2385,30 +1797,24 @@ export class PcmService {
             record.created_at,
           ]
         );
-
         return {
           entity: record,
+          entityId: record.id,
           taskId: record.task_id,
           projectId: taskRow?.project_id ?? null,
-          summary: `Recorded runtime route ${record.id} for task ${record.task_id} [status=${record.status}]`,
+          summary: `Recorded runtime route ${record.id} for task ${record.task_id} [${record.status}]`,
           evidenceRefs: record.evidence_refs,
         };
       },
     });
   }
 
-  public runtimeRouteList(
-    rawInput: Record<string, unknown>
-  ): PaginatedResult<RuntimeRouteRecord> {
+  public runtimeRouteList(rawInput: Record<string, unknown>): PaginatedResult<RuntimeRouteRecord> {
     const input = assertObject(rawInput, 'runtime_route_list');
     assertNoCallerNamespaceSpoofing(input, this.namespace);
     const { limit, offset } = validatePagination(input);
     const taskId = assertNonEmptyString(input.task_id, 'task_id', MAX_SHORT_TEXT_LENGTH);
-    const status =
-      input.status !== undefined
-        ? assertEnum(input.status, RUNTIME_ROUTE_STATUS_VALUES, 'status')
-        : null;
-
+    const status = input.status !== undefined ? assertEnum(input.status, RUNTIME_ROUTE_STATUS_VALUES, 'status') : null;
     this.assertEntityInNamespace('tasks', taskId, 'Task');
 
     const whereClauses = ['namespace_id = ?', 'task_id = ?'];
@@ -2417,46 +1823,28 @@ export class PcmService {
       whereClauses.push('status = ?');
       params.push(status);
     }
-
     const whereSql = whereClauses.join(' AND ');
-    const countRow = this.db.get<{ cnt: number }>(
-      `SELECT COUNT(*) as cnt FROM runtime_routes WHERE ${whereSql}`,
-      params
+    const totalCount = Number(
+      this.db.get<{ cnt: number }>(`SELECT COUNT(*) as cnt FROM runtime_routes WHERE ${whereSql}`, params)?.cnt ?? 0
     );
-    const totalCount = countRow ? Number(countRow.cnt) : 0;
-
     const rows = this.db.all(
       `SELECT * FROM runtime_routes WHERE ${whereSql} ORDER BY created_at DESC, id ASC LIMIT ? OFFSET ?`,
       [...params, limit, offset]
     );
-
     const items = rows.map(mapRuntimeRouteRow);
-    return {
-      items,
-      total_count: totalCount,
-      limit,
-      offset,
-      has_more: offset + items.length < totalCount,
-    };
+    return { items, total_count: totalCount, limit, offset, has_more: offset + items.length < totalCount };
   }
 
   // ==========================================================================
-  // 9. Capability Observations (Record, Get with Freshness Labels)
+  // 9. Capability Observations
   // ==========================================================================
 
-  private attachFreshness(
-    record: CapabilityObservationRecord,
-    evaluatedAtIso: string
-  ): CapabilityObservationRecord {
+  private attachFreshness(record: CapabilityObservationRecord, evaluatedAtIso: string): CapabilityObservationRecord {
     const evalMs = Date.parse(evaluatedAtIso);
     const measuredMs = Date.parse(record.measured_at);
-    const ageSeconds = Number.isFinite(measuredMs)
-      ? Math.max(0, Math.round((evalMs - measuredMs) / 1000))
-      : 0;
-
+    const ageSeconds = Number.isFinite(measuredMs) ? Math.max(0, Math.round((evalMs - measuredMs) / 1000)) : 0;
     let isStale = false;
     let status: 'fresh' | 'stale' | 'expired' = 'fresh';
-
     if (record.valid_until) {
       const validUntilMs = Date.parse(record.valid_until);
       if (Number.isFinite(validUntilMs) && evalMs > validUntilMs) {
@@ -2464,76 +1852,38 @@ export class PcmService {
         status = 'expired';
       }
     }
-
-    if (!isStale) {
-      const thresholdSec = DEFAULT_STALE_THRESHOLDS_SECONDS[record.kind] ?? 3600;
-      if (ageSeconds > thresholdSec) {
-        isStale = true;
-        status = 'stale';
-      }
+    if (!isStale && ageSeconds > (DEFAULT_STALE_THRESHOLDS_SECONDS[record.kind] ?? 3600)) {
+      isStale = true;
+      status = 'stale';
     }
-
-    return {
-      ...record,
-      freshness: {
-        is_stale: isStale,
-        status,
-        age_seconds: ageSeconds,
-        evaluated_at: evaluatedAtIso,
-      },
-    };
+    return { ...record, freshness: { is_stale: isStale, status, age_seconds: ageSeconds, evaluated_at: evaluatedAtIso } };
   }
 
-  public capabilityObservationRecord(
-    rawInput: Record<string, unknown>
-  ): MutationResult<CapabilityObservationRecord> {
+  public capabilityObservationRecord(rawInput: Record<string, unknown>): MutationResult<CapabilityObservationRecord> {
     const input = assertObject(rawInput, 'capability_observation_record');
     assertNoCallerNamespaceSpoofing(input, this.namespace);
     assertNoSecrets(input, 'capability_observation_record');
 
-    const machineOrRuntimeId = assertNonEmptyString(
-      input.machine_or_runtime_id,
-      'machine_or_runtime_id',
-      MAX_SHORT_TEXT_LENGTH
-    );
+    const machineOrRuntimeId = assertNonEmptyString(input.machine_or_runtime_id, 'machine_or_runtime_id', MAX_SHORT_TEXT_LENGTH);
     const kind = assertEnum(input.kind, CAPABILITY_OBSERVATION_KINDS, 'kind');
     const backend = assertOptionalString(input.backend, 'backend', 128);
     const observations = assertObject(input.observations, 'observations');
-    if (Object.keys(observations).length === 0) {
-      throw new PcmError('INVALID_INPUT', 'observations object must not be empty');
-    }
-    const measurementMethod = assertOptionalString(
-      input.measurement_method,
-      'measurement_method',
-      MAX_SHORT_TEXT_LENGTH
-    );
+    if (Object.keys(observations).length === 0) throw new PcmError('INVALID_INPUT', 'observations must not be empty');
+    const measurementMethod = assertOptionalString(input.measurement_method, 'measurement_method', MAX_SHORT_TEXT_LENGTH);
     const measuredAt = assertNonEmptyString(input.measured_at, 'measured_at', 64);
-    if (Number.isNaN(Date.parse(measuredAt))) {
-      throw new PcmError('INVALID_INPUT', 'measured_at must be a valid ISO-8601 timestamp');
-    }
+    if (Number.isNaN(Date.parse(measuredAt))) throw new PcmError('INVALID_INPUT', 'measured_at must be valid ISO-8601');
     const validUntil = assertOptionalString(input.valid_until, 'valid_until', 64);
-    if (validUntil && Number.isNaN(Date.parse(validUntil))) {
-      throw new PcmError('INVALID_INPUT', 'valid_until must be a valid ISO-8601 timestamp');
-    }
-    const sourceReceiptId = assertOptionalString(
-      input.source_receipt_id,
-      'source_receipt_id',
-      MAX_SHORT_TEXT_LENGTH
-    );
+    if (validUntil && Number.isNaN(Date.parse(validUntil))) throw new PcmError('INVALID_INPUT', 'valid_until must be valid ISO-8601');
+    const sourceReceiptId = assertOptionalString(input.source_receipt_id, 'source_receipt_id', MAX_SHORT_TEXT_LENGTH);
 
     return this.executeWriteWithReceipt({
       operation: 'capability_observation_record',
       eventType: 'capability_observation.recorded',
       rawInput: input,
       mutate: (now) => {
-        if (sourceReceiptId) {
-          this.assertEntityInNamespace('receipts', sourceReceiptId, 'Receipt');
-        }
-
-        const id =
-          input.id !== undefined
-            ? assertNonEmptyString(input.id, 'id', MAX_SHORT_TEXT_LENGTH)
-            : this.newId('cap');
+        if (sourceReceiptId) this.assertEntityInNamespace('receipts', sourceReceiptId, 'Receipt');
+        const id = input.id !== undefined ? assertNonEmptyString(input.id, 'id', MAX_SHORT_TEXT_LENGTH) : this.newId('cap');
+        this.assertIdAvailable('capability_observations', id);
 
         const baseRecord: CapabilityObservationRecord = {
           id,
@@ -2548,12 +1898,10 @@ export class PcmService {
           source_receipt_id: sourceReceiptId,
           created_at: now,
         };
-
         this.db.run(
           `INSERT INTO capability_observations (
             id, namespace_id, machine_or_runtime_id, kind, backend,
-            observations_json, measurement_method, measured_at,
-            valid_until, source_receipt_id, created_at
+            observations_json, measurement_method, measured_at, valid_until, source_receipt_id, created_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             baseRecord.id,
@@ -2569,39 +1917,26 @@ export class PcmService {
             baseRecord.created_at,
           ]
         );
-
-        const withFreshness = this.attachFreshness(baseRecord, now);
         return {
-          entity: withFreshness,
-          summary: `Recorded supplied ${baseRecord.kind} observation ${baseRecord.id} for runtime "${baseRecord.machine_or_runtime_id}"`,
+          entity: this.attachFreshness(baseRecord, now),
+          entityId: baseRecord.id,
+          summary: `Recorded ${baseRecord.kind} observation ${baseRecord.id} for "${baseRecord.machine_or_runtime_id}"`,
         };
       },
     });
   }
 
-  public capabilityObservationGet(
-    rawInput: Record<string, unknown> = {}
-  ): PaginatedResult<CapabilityObservationRecord> {
+  public capabilityObservationGet(rawInput: Record<string, unknown> = {}): PaginatedResult<CapabilityObservationRecord> {
     const input = assertObject(rawInput, 'capability_observation_get');
     assertNoCallerNamespaceSpoofing(input, this.namespace);
     const { limit, offset } = validatePagination(input);
-
-    const machineOrRuntimeId = assertOptionalString(
-      input.machine_or_runtime_id,
-      'machine_or_runtime_id',
-      MAX_SHORT_TEXT_LENGTH
-    );
-    const kind =
-      input.kind !== undefined
-        ? assertEnum(input.kind, CAPABILITY_OBSERVATION_KINDS, 'kind')
-        : null;
+    const machineOrRuntimeId = assertOptionalString(input.machine_or_runtime_id, 'machine_or_runtime_id', MAX_SHORT_TEXT_LENGTH);
+    const kind = input.kind !== undefined ? assertEnum(input.kind, CAPABILITY_OBSERVATION_KINDS, 'kind') : null;
     const backend = assertOptionalString(input.backend, 'backend', 128);
-    const evaluatedAt =
-      assertOptionalString(input.as_of, 'as_of', 64) ?? this.nowIso();
+    const evaluatedAt = assertOptionalString(input.as_of, 'as_of', 64) ?? this.nowIso();
 
     const whereClauses = ['namespace_id = ?'];
     const params: unknown[] = [this.namespace];
-
     if (machineOrRuntimeId) {
       whereClauses.push('machine_or_runtime_id = ?');
       params.push(machineOrRuntimeId);
@@ -2614,36 +1949,20 @@ export class PcmService {
       whereClauses.push('backend = ?');
       params.push(backend);
     }
-
     const whereSql = whereClauses.join(' AND ');
-    const countRow = this.db.get<{ cnt: number }>(
-      `SELECT COUNT(*) as cnt FROM capability_observations WHERE ${whereSql}`,
-      params
+    const totalCount = Number(
+      this.db.get<{ cnt: number }>(`SELECT COUNT(*) as cnt FROM capability_observations WHERE ${whereSql}`, params)?.cnt ?? 0
     );
-    const totalCount = countRow ? Number(countRow.cnt) : 0;
-
     const rows = this.db.all(
-      `SELECT * FROM capability_observations
-       WHERE ${whereSql}
-       ORDER BY measured_at DESC, id ASC
-       LIMIT ? OFFSET ?`,
+      `SELECT * FROM capability_observations WHERE ${whereSql} ORDER BY measured_at DESC, id ASC LIMIT ? OFFSET ?`,
       [...params, limit, offset]
     );
-
-    const items = rows.map((r) =>
-      this.attachFreshness(mapCapabilityObservationRow(r), evaluatedAt)
-    );
-    return {
-      items,
-      total_count: totalCount,
-      limit,
-      offset,
-      has_more: offset + items.length < totalCount,
-    };
+    const items = rows.map((r) => this.attachFreshness(mapCapabilityObservationRow(r), evaluatedAt));
+    return { items, total_count: totalCount, limit, offset, has_more: offset + items.length < totalCount };
   }
 
   // ==========================================================================
-  // 10. Operational Receipts (Append, Search)
+  // 10. Operational Receipts
   // ==========================================================================
 
   public receiptAppend(rawInput: Record<string, unknown>): ReceiptRecord {
@@ -2653,23 +1972,11 @@ export class PcmService {
 
     const taskId = assertOptionalString(input.task_id, 'task_id', MAX_SHORT_TEXT_LENGTH);
     const projectId = assertOptionalString(input.project_id, 'project_id', MAX_SHORT_TEXT_LENGTH);
-    const correlationId = assertOptionalString(
-      input.correlation_id,
-      'correlation_id',
-      MAX_SHORT_TEXT_LENGTH
-    );
-    const idempotencyKey = assertOptionalString(
-      input.idempotency_key,
-      'idempotency_key',
-      MAX_SHORT_TEXT_LENGTH
-    );
+    const correlationId = assertOptionalString(input.correlation_id, 'correlation_id', MAX_SHORT_TEXT_LENGTH);
+    const idempotencyKey = assertOptionalString(input.idempotency_key, 'idempotency_key', MAX_SHORT_TEXT_LENGTH);
     const eventType = assertNonEmptyString(input.event_type, 'event_type', 128);
     const operation = assertNonEmptyString(input.operation, 'operation', 128);
-    const actorAttribution = assertOptionalString(
-      input.actor_attribution,
-      'actor_attribution',
-      MAX_SHORT_TEXT_LENGTH
-    );
+    const actorAttribution = assertOptionalString(input.actor_attribution, 'actor_attribution', MAX_SHORT_TEXT_LENGTH);
     const outcome = assertEnum(input.outcome, RECEIPT_OUTCOME_VALUES, 'outcome');
     const summary = assertNonEmptyString(input.summary, 'summary', MAX_TEXT_LENGTH);
     const evidenceRefs = assertStringArray(input.evidence_refs, 'evidence_refs');
@@ -2686,51 +1993,27 @@ export class PcmService {
         stateVersions[k] = v;
       }
     }
-
-    let metadata: Record<string, unknown> | null = null;
-    if (input.metadata !== undefined && input.metadata !== null) {
-      metadata = redactSecrets(assertObject(input.metadata, 'metadata'));
-    }
-
+    const metadata =
+      input.metadata !== undefined && input.metadata !== null ? redactSecrets(assertObject(input.metadata, 'metadata')) : null;
     const payloadHash = idempotencyKey ? computePayloadHash('receipt_append', input) : null;
 
     return this.db.transaction(() => {
       if (idempotencyKey && payloadHash) {
-        const existingKey = this.db.get<{
-          operation: string;
-          payload_hash: string;
-          response_json: string;
-        }>(
-          `SELECT operation, payload_hash, response_json
-           FROM idempotency_keys
-           WHERE namespace_id = ? AND idempotency_key = ?`,
+        const existingKey = this.db.get<{ operation: string; payload_hash: string; response_json: string }>(
+          'SELECT operation, payload_hash, response_json FROM idempotency_keys WHERE namespace_id = ? AND idempotency_key = ?',
           [this.namespace, idempotencyKey]
         );
         if (existingKey) {
-          if (
-            existingKey.operation !== 'receipt_append' ||
-            existingKey.payload_hash !== payloadHash
-          ) {
-            throw new PcmError(
-              'DUPLICATE_IDEMPOTENCY_KEY',
-              `Idempotency key "${idempotencyKey}" already used with different payload`
-            );
+          if (existingKey.operation !== 'receipt_append' || existingKey.payload_hash !== payloadHash) {
+            throw new PcmError('DUPLICATE_IDEMPOTENCY_KEY', `Idempotency key "${idempotencyKey}" already used with different payload`);
           }
           return JSON.parse(existingKey.response_json) as ReceiptRecord;
         }
       }
-
-      if (taskId) {
-        this.assertEntityInNamespace('tasks', taskId, 'Task');
-      }
-      if (projectId) {
-        this.assertEntityInNamespace('projects', projectId, 'Project');
-      }
-
-      const id =
-        input.id !== undefined
-          ? assertNonEmptyString(input.id, 'id', MAX_SHORT_TEXT_LENGTH)
-          : this.newId('rcpt');
+      if (taskId) this.assertEntityInNamespace('tasks', taskId, 'Task');
+      if (projectId) this.assertEntityInNamespace('projects', projectId, 'Project');
+      const id = input.id !== undefined ? assertNonEmptyString(input.id, 'id', MAX_SHORT_TEXT_LENGTH) : this.newId('rcpt');
+      this.assertIdAvailable('receipts', id);
       const now = this.nowIso();
 
       const record: ReceiptRecord = {
@@ -2751,7 +2034,6 @@ export class PcmService {
         state_versions: stateVersions,
         metadata,
       };
-
       this.db.run(
         `INSERT INTO receipts (
           id, namespace_id, task_id, project_id, correlation_id, idempotency_key,
@@ -2777,16 +2059,14 @@ export class PcmService {
           record.metadata ? JSON.stringify(record.metadata) : null,
         ]
       );
-
       if (idempotencyKey && payloadHash) {
         this.db.run(
           `INSERT INTO idempotency_keys (
-            namespace_id, idempotency_key, operation, payload_hash, receipt_id, response_json, created_at
-          ) VALUES (?, ?, 'receipt_append', ?, ?, ?, ?)`,
-          [this.namespace, idempotencyKey, payloadHash, record.id, JSON.stringify(record), now]
+            namespace_id, idempotency_key, operation, payload_hash, receipt_id, response_json, created_at, entity_id
+          ) VALUES (?, ?, 'receipt_append', ?, ?, ?, ?, ?)`,
+          [this.namespace, idempotencyKey, payloadHash, record.id, JSON.stringify(record), now, record.id]
         );
       }
-
       return record;
     });
   }
@@ -2796,83 +2076,48 @@ export class PcmService {
     assertNoCallerNamespaceSpoofing(input, this.namespace);
     const { limit, offset } = validatePagination(input);
 
-    const taskId = assertOptionalString(input.task_id, 'task_id', MAX_SHORT_TEXT_LENGTH);
-    const projectId = assertOptionalString(input.project_id, 'project_id', MAX_SHORT_TEXT_LENGTH);
-    const operation = assertOptionalString(input.operation, 'operation', 128);
-    const eventType = assertOptionalString(input.event_type, 'event_type', 128);
-    const outcome =
-      input.outcome !== undefined
-        ? assertEnum(input.outcome, RECEIPT_OUTCOME_VALUES, 'outcome')
-        : null;
-    const correlationId = assertOptionalString(
-      input.correlation_id,
-      'correlation_id',
-      MAX_SHORT_TEXT_LENGTH
-    );
-
     const whereClauses = ['namespace_id = ?'];
     const params: unknown[] = [this.namespace];
-
-    if (taskId) {
-      whereClauses.push('task_id = ?');
-      params.push(taskId);
+    const filters: Array<[string, unknown, number]> = [
+      ['task_id', input.task_id, MAX_SHORT_TEXT_LENGTH],
+      ['project_id', input.project_id, MAX_SHORT_TEXT_LENGTH],
+      ['operation', input.operation, 128],
+      ['event_type', input.event_type, 128],
+      ['correlation_id', input.correlation_id, MAX_SHORT_TEXT_LENGTH],
+    ];
+    for (const [col, raw, max] of filters) {
+      const val = assertOptionalString(raw, col, max);
+      if (val) {
+        whereClauses.push(`${col} = ?`);
+        params.push(val);
+      }
     }
-    if (projectId) {
-      whereClauses.push('project_id = ?');
-      params.push(projectId);
-    }
-    if (operation) {
-      whereClauses.push('operation = ?');
-      params.push(operation);
-    }
-    if (eventType) {
-      whereClauses.push('event_type = ?');
-      params.push(eventType);
-    }
-    if (outcome) {
+    if (input.outcome !== undefined) {
       whereClauses.push('outcome = ?');
-      params.push(outcome);
-    }
-    if (correlationId) {
-      whereClauses.push('correlation_id = ?');
-      params.push(correlationId);
+      params.push(assertEnum(input.outcome, RECEIPT_OUTCOME_VALUES, 'outcome'));
     }
 
     const whereSql = whereClauses.join(' AND ');
-    const countRow = this.db.get<{ cnt: number }>(
-      `SELECT COUNT(*) as cnt FROM receipts WHERE ${whereSql}`,
-      params
+    const totalCount = Number(
+      this.db.get<{ cnt: number }>(`SELECT COUNT(*) as cnt FROM receipts WHERE ${whereSql}`, params)?.cnt ?? 0
     );
-    const totalCount = countRow ? Number(countRow.cnt) : 0;
-
     const rows = this.db.all(
       `SELECT * FROM receipts WHERE ${whereSql} ORDER BY timestamp DESC, id ASC LIMIT ? OFFSET ?`,
       [...params, limit, offset]
     );
-
     const items = rows.map(mapReceiptRow);
-    return {
-      items,
-      total_count: totalCount,
-      limit,
-      offset,
-      has_more: offset + items.length < totalCount,
-    };
+    return { items, total_count: totalCount, limit, offset, has_more: offset + items.length < totalCount };
   }
 
   // ==========================================================================
-  // 11. Knowledge Navigation (Get / Update / Combined Get-Update)
+  // 11. Knowledge Navigation (dedicated get + update; combined duplicate removed)
   // ==========================================================================
 
-  public knowledgeNavigationGet(
-    rawInput: Record<string, unknown>
-  ): KnowledgeNavigationRecord | null {
+  public knowledgeNavigationGet(rawInput: Record<string, unknown>): KnowledgeNavigationRecord | null {
     const input = assertObject(rawInput, 'knowledge_navigation_get');
     assertNoCallerNamespaceSpoofing(input, this.namespace);
     const taskId = assertNonEmptyString(input.task_id, 'task_id', MAX_SHORT_TEXT_LENGTH);
-
     this.assertEntityInNamespace('tasks', taskId, 'Task');
-
     const row = this.db.get(
       'SELECT * FROM knowledge_navigation WHERE namespace_id = ? AND task_id = ?',
       [this.namespace, taskId]
@@ -2880,46 +2125,20 @@ export class PcmService {
     return row ? mapKnowledgeNavigationRow(row) : null;
   }
 
-  public knowledgeNavigationUpdate(
-    rawInput: Record<string, unknown>
-  ): MutationResult<KnowledgeNavigationRecord> {
+  public knowledgeNavigationUpdate(rawInput: Record<string, unknown>): MutationResult<KnowledgeNavigationRecord> {
     const input = assertObject(rawInput, 'knowledge_navigation_update');
     assertNoCallerNamespaceSpoofing(input, this.namespace);
     assertNoSecrets(input, 'knowledge_navigation_update');
 
     const taskId = assertNonEmptyString(input.task_id, 'task_id', MAX_SHORT_TEXT_LENGTH);
     const expectedVersion = assertExpectedVersion(input.expected_version);
-
     const domain = assertNonEmptyString(input.domain, 'domain', MAX_SHORT_TEXT_LENGTH);
     const subject = assertNonEmptyString(input.subject, 'subject', MAX_SHORT_TEXT_LENGTH);
-    const chapterOrConcept = assertNonEmptyString(
-      input.chapter_or_concept,
-      'chapter_or_concept',
-      MAX_SHORT_TEXT_LENGTH
-    );
-    const currentPosition = assertNonEmptyString(
-      input.current_position,
-      'current_position',
-      MAX_POINTER_TEXT_LENGTH
-    );
-    const prerequisiteRefs = assertStringArray(
-      input.prerequisite_refs,
-      'prerequisite_refs',
-      50,
-      MAX_SHORT_TEXT_LENGTH
-    );
-    const sourceRefs = assertStringArray(
-      input.source_refs,
-      'source_refs',
-      50,
-      MAX_SHORT_TEXT_LENGTH
-    );
-    const unresolvedItems = assertStringArray(
-      input.unresolved_items,
-      'unresolved_items',
-      50,
-      MAX_SHORT_TEXT_LENGTH
-    );
+    const chapterOrConcept = assertNonEmptyString(input.chapter_or_concept, 'chapter_or_concept', MAX_SHORT_TEXT_LENGTH);
+    const currentPosition = assertNonEmptyString(input.current_position, 'current_position', MAX_POINTER_TEXT_LENGTH);
+    const prerequisiteRefs = assertStringArray(input.prerequisite_refs, 'prerequisite_refs', 50, MAX_SHORT_TEXT_LENGTH);
+    const sourceRefs = assertStringArray(input.source_refs, 'source_refs', 50, MAX_SHORT_TEXT_LENGTH);
+    const unresolvedItems = assertStringArray(input.unresolved_items, 'unresolved_items', 50, MAX_SHORT_TEXT_LENGTH);
 
     return this.executeWriteWithReceipt({
       operation: 'knowledge_navigation_update',
@@ -2927,28 +2146,21 @@ export class PcmService {
       rawInput: input,
       mutate: (now) => {
         this.assertEntityInNamespace('tasks', taskId, 'Task');
-        const taskRow = this.db.get<{ project_id: string | null }>(
-          'SELECT project_id FROM tasks WHERE id = ? AND namespace_id = ?',
-          [taskId, this.namespace]
-        );
-
+        const taskRow = this.db.get<{ project_id: string | null }>('SELECT project_id FROM tasks WHERE id = ? AND namespace_id = ?', [taskId, this.namespace]);
         const existingRow = this.db.get(
           'SELECT * FROM knowledge_navigation WHERE namespace_id = ? AND task_id = ?',
           [this.namespace, taskId]
         );
-
         if (!existingRow) {
-          if (expectedVersion !== 0 && expectedVersion !== 1) {
+          if (expectedVersion !== 0) {
             throw new PcmError(
               'VERSION_CONFLICT',
-              `Knowledge navigation for task "${taskId}" does not exist yet; expected_version must be 0 (or 1 for initial creation), received ${expectedVersion}`,
+              `Knowledge navigation for task "${taskId}" does not exist yet; expected_version must be 0`,
               { task_id: taskId, expected_version: expectedVersion, actual_version: 0 }
             );
           }
-
-          const id = this.newId('knav');
           const created: KnowledgeNavigationRecord = {
-            id,
+            id: this.newId('knav'),
             namespace_id: this.namespace,
             task_id: taskId,
             domain,
@@ -2962,7 +2174,6 @@ export class PcmService {
             created_at: now,
             updated_at: now,
           };
-
           this.db.run(
             `INSERT INTO knowledge_navigation (
               id, namespace_id, task_id, domain, subject, chapter_or_concept,
@@ -2984,12 +2195,12 @@ export class PcmService {
               created.updated_at,
             ]
           );
-
           return {
             entity: created,
+            entityId: created.id,
             taskId,
             projectId: taskRow?.project_id ?? null,
-            summary: `Initialized knowledge navigation pointer for task ${taskId} (${domain}/${subject}) v1`,
+            summary: `Initialized knowledge navigation for task ${taskId} (${domain}/${subject}) v1`,
             stateVersions: { [`knowledge_navigation:${taskId}`]: 1 },
           };
         }
@@ -2998,11 +2209,10 @@ export class PcmService {
         if (current.version !== expectedVersion) {
           throw new PcmError(
             'VERSION_CONFLICT',
-            `Knowledge navigation version conflict for task "${taskId}": expected_version=${expectedVersion}, actual_version=${current.version}`,
+            `Knowledge navigation version conflict for "${taskId}": expected=${expectedVersion}, actual=${current.version}`,
             { task_id: taskId, expected_version: expectedVersion, actual_version: current.version }
           );
         }
-
         const updated: KnowledgeNavigationRecord = {
           ...current,
           domain,
@@ -3015,18 +2225,10 @@ export class PcmService {
           version: current.version + 1,
           updated_at: now,
         };
-
         const res = this.db.run(
           `UPDATE knowledge_navigation
-           SET domain = ?,
-               subject = ?,
-               chapter_or_concept = ?,
-               prerequisite_refs_json = ?,
-               source_refs_json = ?,
-               current_position = ?,
-               unresolved_items_json = ?,
-               version = ?,
-               updated_at = ?
+           SET domain = ?, subject = ?, chapter_or_concept = ?, prerequisite_refs_json = ?,
+               source_refs_json = ?, current_position = ?, unresolved_items_json = ?, version = ?, updated_at = ?
            WHERE namespace_id = ? AND task_id = ? AND version = ?`,
           [
             updated.domain,
@@ -3043,67 +2245,39 @@ export class PcmService {
             expectedVersion,
           ]
         );
-
-        if (res.changes !== 1) {
-          throw new PcmError('VERSION_CONFLICT', 'Knowledge navigation concurrent update conflict');
-        }
-
+        if (res.changes !== 1) throw new PcmError('VERSION_CONFLICT', 'Knowledge navigation concurrent update conflict');
         return {
           entity: updated,
+          entityId: updated.id,
           taskId,
           projectId: taskRow?.project_id ?? null,
-          summary: `Updated knowledge navigation pointer for task ${taskId} to v${updated.version} (pos="${updated.current_position}")`,
+          summary: `Updated knowledge navigation for task ${taskId} to v${updated.version}`,
           stateVersions: { [`knowledge_navigation:${taskId}`]: updated.version },
         };
       },
     });
   }
 
-  public knowledgeNavigationGetUpdate(rawInput: Record<string, unknown>): unknown {
-    const input = assertObject(rawInput, 'pcm_knowledge_navigation_get_update');
-    assertNoCallerNamespaceSpoofing(input, this.namespace);
-    const mode = input.action ?? (input.expected_version !== undefined ? 'update' : 'get');
-    if (mode === 'get') {
-      return {
-        mode: 'get',
-        navigation: this.knowledgeNavigationGet(input),
-      };
-    }
-    if (mode === 'update') {
-      return {
-        mode: 'update',
-        ...this.knowledgeNavigationUpdate(input),
-      };
-    }
-    throw new PcmError('INVALID_INPUT', 'action must be "get" or "update"');
-  }
-
   // ==========================================================================
-  // 12. Bounded Worker Context Bundle (pcm_context_bundle_get)
+  // 12. Bounded Worker Context Bundle
   // ==========================================================================
 
   public contextBundleGet(rawInput: Record<string, unknown>): Record<string, unknown> {
     const input = assertObject(rawInput, 'context_bundle_get');
     assertNoCallerNamespaceSpoofing(input, this.namespace);
-
     const taskId = assertOptionalString(input.task_id, 'task_id', MAX_SHORT_TEXT_LENGTH);
     let projectId = assertOptionalString(input.project_id, 'project_id', MAX_SHORT_TEXT_LENGTH);
-
     if (!taskId && !projectId) {
-      throw new PcmError(
-        'INVALID_INPUT',
-        'context_bundle_get requires at least one of task_id or project_id'
-      );
+      throw new PcmError('INVALID_INPUT', 'context_bundle_get requires task_id or project_id');
     }
 
     const clampBound = (val: unknown, def: number, max: number): number => {
       if (val === undefined || val === null) return def;
       if (typeof val !== 'number' || !Number.isInteger(val) || val < 1 || val > max) {
-        throw new PcmError('INVALID_INPUT', `Section limit must be an integer between 1 and ${max}`);
+        throw new PcmError('INVALID_INPUT', `Section limit must be an integer 1..${max}`);
       }
       return val;
     };
-
     const maxDecisions = clampBound(input.max_decisions, 5, 25);
     const maxArtifacts = clampBound(input.max_artifacts, 10, 25);
     const maxRoutes = clampBound(input.max_routes, 5, 25);
@@ -3115,68 +2289,31 @@ export class PcmService {
     if (taskId) {
       task = this.taskGet({ id: taskId });
       if (projectId && task.project_id && task.project_id !== projectId) {
-        throw new PcmError(
-          'INVALID_INPUT',
-          `Task "${taskId}" belongs to project "${task.project_id}", not "${projectId}"`
-        );
+        throw new PcmError('INVALID_INPUT', `Task "${taskId}" belongs to a different project`);
       }
-      if (!projectId && task.project_id) {
-        projectId = task.project_id;
-      }
+      if (!projectId && task.project_id) projectId = task.project_id;
     }
 
-    let project: (ProjectRecord & { task_ids: string[]; artifact_ids: string[] }) | null = null;
-    if (projectId) {
-      project = this.projectGet({ id: projectId });
-    }
-
+    const project = projectId ? this.projectGet({ id: projectId }) : null;
     const knowledgeNav = task ? this.knowledgeNavigationGet({ task_id: task.id }) : null;
+    const decisionsResult = task ? this.decisionList({ task_id: task.id, limit: maxDecisions, offset: 0 }) : { items: [], total_count: 0 };
+    const routesResult = task ? this.runtimeRouteList({ task_id: task.id, limit: maxRoutes, offset: 0 }) : { items: [], total_count: 0 };
 
-    // Decisions (strictly scoped to task)
-    const decisionsResult = task
-      ? this.decisionList({ task_id: task.id, limit: maxDecisions, offset: 0 })
-      : { items: [], total_count: 0 };
+    const artRes = task
+      ? this.artifactList({ task_id: task.id, limit: maxArtifacts, offset: 0 })
+      : project
+        ? this.artifactList({ project_id: project.id, limit: maxArtifacts, offset: 0 })
+        : { items: [], total_count: 0 };
 
-    // Runtime Routes (strictly scoped to task)
-    const routesResult = task
-      ? this.runtimeRouteList({ task_id: task.id, limit: maxRoutes, offset: 0 })
-      : { items: [], total_count: 0 };
+    const rcptRes = task
+      ? this.receiptSearch({ task_id: task.id, limit: maxReceipts, offset: 0 })
+      : project
+        ? this.receiptSearch({ project_id: project.id, limit: maxReceipts, offset: 0 })
+        : { items: [], total_count: 0 };
 
-    // Artifacts (strictly scoped to task or project, never unrelated entities)
-    let artifactsTotal = 0;
-    let artifactItems: ArtifactRecord[] = [];
-    if (task) {
-      const artRes = this.artifactList({ task_id: task.id, limit: maxArtifacts, offset: 0 });
-      artifactItems = artRes.items;
-      artifactsTotal = artRes.total_count;
-    } else if (project) {
-      const artRes = this.artifactList({ project_id: project.id, limit: maxArtifacts, offset: 0 });
-      artifactItems = artRes.items;
-      artifactsTotal = artRes.total_count;
-    }
-
-    // Recent Receipts (strictly scoped to task or project, never dumping full history)
-    let receiptsTotal = 0;
-    let receiptItems: ReceiptRecord[] = [];
-    if (task) {
-      const rcptRes = this.receiptSearch({ task_id: task.id, limit: maxReceipts, offset: 0 });
-      receiptItems = rcptRes.items;
-      receiptsTotal = rcptRes.total_count;
-    } else if (project) {
-      const rcptRes = this.receiptSearch({ project_id: project.id, limit: maxReceipts, offset: 0 });
-      receiptItems = rcptRes.items;
-      receiptsTotal = rcptRes.total_count;
-    }
-
-    // Relevant active memories (scoped to this task, its project, or user-level in this namespace)
     const now = this.nowIso();
-    const memWhere: string[] = [
-      'namespace_id = ?',
-      "status = 'active'",
-      '(expires_at IS NULL OR expires_at > ?)',
-    ];
+    const memWhere = ['namespace_id = ?', "status = 'active'", '(expires_at IS NULL OR expires_at > ?)'];
     const memParams: unknown[] = [this.namespace, now];
-
     if (task && project) {
       memWhere.push("(scope = 'user' OR (scope = 'project' AND project_id = ?) OR (scope = 'task' AND task_id = ?))");
       memParams.push(project.id, task.id);
@@ -3187,30 +2324,18 @@ export class PcmService {
       memWhere.push("(scope = 'user' OR (scope = 'project' AND project_id = ?))");
       memParams.push(project.id);
     }
-
     const memWhereSql = memWhere.join(' AND ');
-    const memCountRow = this.db.get<{ cnt: number }>(
-      `SELECT COUNT(*) as cnt FROM memories WHERE ${memWhereSql}`,
-      memParams
+    const memoriesTotal = Number(
+      this.db.get<{ cnt: number }>(`SELECT COUNT(*) as cnt FROM memories WHERE ${memWhereSql}`, memParams)?.cnt ?? 0
     );
-    const memoriesTotal = memCountRow ? Number(memCountRow.cnt) : 0;
-    const memRows = this.db.all(
-      `SELECT * FROM memories WHERE ${memWhereSql} ORDER BY updated_at DESC, id ASC LIMIT ?`,
-      [...memParams, maxMemories]
-    );
-    const memoryItems = memRows.map(mapMemoryRow);
-
-    const entityVersions: Record<string, number> = {
-      profile: profile.version,
-      ...(project ? { [`project:${project.id}`]: project.version } : {}),
-      ...(task ? { [`task:${task.id}`]: task.version } : {}),
-      ...(knowledgeNav ? { [`knowledge_navigation:${task!.id}`]: knowledgeNav.version } : {}),
-    };
+    const memoryItems = this.db
+      .all(`SELECT * FROM memories WHERE ${memWhereSql} ORDER BY updated_at DESC, id ASC LIMIT ?`, [...memParams, maxMemories])
+      .map(mapMemoryRow);
 
     const decisionsOmitted = Math.max(0, decisionsResult.total_count - decisionsResult.items.length);
-    const artifactsOmitted = Math.max(0, artifactsTotal - artifactItems.length);
+    const artifactsOmitted = Math.max(0, artRes.total_count - artRes.items.length);
     const routesOmitted = Math.max(0, routesResult.total_count - routesResult.items.length);
-    const receiptsOmitted = Math.max(0, receiptsTotal - receiptItems.length);
+    const receiptsOmitted = Math.max(0, rcptRes.total_count - rcptRes.items.length);
     const memoriesOmitted = Math.max(0, memoriesTotal - memoryItems.length);
 
     return {
@@ -3224,7 +2349,12 @@ export class PcmService {
         max_receipts: maxReceipts,
         max_memories: maxMemories,
       },
-      entity_versions: entityVersions,
+      entity_versions: {
+        profile: profile.version,
+        ...(project ? { [`project:${project.id}`]: project.version } : {}),
+        ...(task ? { [`task:${task.id}`]: task.version } : {}),
+        ...(knowledgeNav ? { [`knowledge_navigation:${task!.id}`]: knowledgeNav.version } : {}),
+      },
       omitted_sections: {
         decisions_omitted: decisionsOmitted,
         artifacts_omitted: artifactsOmitted,
@@ -3260,139 +2390,63 @@ export class PcmService {
           }
         : null,
       knowledge_navigation: knowledgeNav,
-      relevant_memories: {
-        items: memoryItems,
-        total_count: memoriesTotal,
-        returned_count: memoryItems.length,
-        omitted_count: memoriesOmitted,
-        truncated: memoriesOmitted > 0,
-      },
-      decisions: {
-        items: decisionsResult.items,
-        total_count: decisionsResult.total_count,
-        returned_count: decisionsResult.items.length,
-        omitted_count: decisionsOmitted,
-        truncated: decisionsOmitted > 0,
-      },
-      artifacts: {
-        items: artifactItems,
-        total_count: artifactsTotal,
-        returned_count: artifactItems.length,
-        omitted_count: artifactsOmitted,
-        truncated: artifactsOmitted > 0,
-      },
-      runtime_routes: {
-        items: routesResult.items,
-        total_count: routesResult.total_count,
-        returned_count: routesResult.items.length,
-        omitted_count: routesOmitted,
-        truncated: routesOmitted > 0,
-      },
-      recent_receipts: {
-        items: receiptItems,
-        total_count: receiptsTotal,
-        returned_count: receiptItems.length,
-        omitted_count: receiptsOmitted,
-        truncated: receiptsOmitted > 0,
-      },
+      relevant_memories: { items: memoryItems, total_count: memoriesTotal, returned_count: memoryItems.length, omitted_count: memoriesOmitted, truncated: memoriesOmitted > 0 },
+      decisions: { items: decisionsResult.items, total_count: decisionsResult.total_count, returned_count: decisionsResult.items.length, omitted_count: decisionsOmitted, truncated: decisionsOmitted > 0 },
+      artifacts: { items: artRes.items, total_count: artRes.total_count, returned_count: artRes.items.length, omitted_count: artifactsOmitted, truncated: artifactsOmitted > 0 },
+      runtime_routes: { items: routesResult.items, total_count: routesResult.total_count, returned_count: routesResult.items.length, omitted_count: routesOmitted, truncated: routesOmitted > 0 },
+      recent_receipts: { items: rcptRes.items, total_count: rcptRes.total_count, returned_count: rcptRes.items.length, omitted_count: receiptsOmitted, truncated: receiptsOmitted > 0 },
     };
   }
 
   // ==========================================================================
-  // 13. Consistent Namespace-Scoped Snapshot Export (pcm_snapshot_export)
+  // 13. Consistent Namespace-Scoped Snapshot Export (async online backup)
   // ==========================================================================
 
-  public snapshotExport(rawInput: Record<string, unknown> = {}): Record<string, unknown> {
+  public async snapshotExport(rawInput: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
     const input = assertObject(rawInput, 'snapshot_export');
     assertNoCallerNamespaceSpoofing(input, this.namespace);
-
-    // Reject any attempt to supply a target path or directory traversal
     if (input.output_path !== undefined || input.path !== undefined || input.file_path !== undefined) {
-      throw new PcmError(
-        'PATH_NOT_ALLOWED',
-        'Snapshot export uses server-generated safe filenames inside PCM_EXPORT_DIR; caller-supplied file paths are forbidden.'
-      );
+      throw new PcmError('PATH_NOT_ALLOWED', 'Caller-supplied file paths are forbidden for snapshot export');
     }
 
     let safeLabel = 'snapshot';
     if (input.label !== undefined && input.label !== null) {
       const rawLabel = assertNonEmptyString(input.label, 'label', 64);
       if (!/^[a-zA-Z0-9_-]{1,64}$/.test(rawLabel)) {
-        throw new PcmError(
-          'PATH_NOT_ALLOWED',
-          'Snapshot label may only contain alphanumeric characters, hyphens, and underscores'
-        );
+        throw new PcmError('PATH_NOT_ALLOWED', 'Snapshot label may only contain [a-zA-Z0-9_-]');
       }
       safeLabel = rawLabel;
     }
 
-    fs.mkdirSync(this.config.exportDir, { recursive: true });
+    const exportDir = path.resolve(this.exportDirForNamespace);
+    fs.mkdirSync(exportDir, { recursive: true });
+    const realExportDir = fs.realpathSync(exportDir);
+
     const now = this.nowIso();
     const safeTs = now.replace(/[:.]/g, '-');
     const shortId = crypto.randomUUID().slice(0, 8);
+    const tempSqliteSnapshotPath = path.join(realExportDir, `.tmp-backup-${this.namespace}-${safeTs}-${shortId}.sqlite`);
 
-    // Step 1: Use SQLite's online backup API (sqlite3_backup_init/step/finish) to create a point-in-time consistent database snapshot
-    const tempSqliteSnapshotPath = path.join(
-      this.config.exportDir,
-      `.tmp-consistent-backup-${this.namespace}-${safeTs}-${shortId}.sqlite`
-    );
+    await this.db.backupToFile(tempSqliteSnapshotPath);
 
-    this.db.backupToFile(tempSqliteSnapshotPath);
-
+    const { SqliteDatabase: SnapshotDb } = await import('../storage/database.js');
     let snapshotDb: SqliteDatabase | null = null;
     try {
-      snapshotDb = new SqliteDatabase(tempSqliteSnapshotPath);
+      snapshotDb = new SnapshotDb(tempSqliteSnapshotPath);
       const schemaStatus = snapshotDb.getSchemaStatus();
 
-      const profileRows = snapshotDb
-        .all('SELECT * FROM profiles WHERE namespace_id = ?', [this.namespace])
-        .map(mapProfileRow);
-      const projects = snapshotDb
-        .all('SELECT * FROM projects WHERE namespace_id = ? ORDER BY created_at ASC', [
-          this.namespace,
-        ])
-        .map(mapProjectRow);
-      const tasks = snapshotDb
-        .all('SELECT * FROM tasks WHERE namespace_id = ? ORDER BY created_at ASC', [
-          this.namespace,
-        ])
-        .map(mapTaskRow);
-      const memories = snapshotDb
-        .all('SELECT * FROM memories WHERE namespace_id = ? ORDER BY created_at ASC', [
-          this.namespace,
-        ])
-        .map(mapMemoryRow);
-      const decisions = snapshotDb
-        .all('SELECT * FROM decisions WHERE namespace_id = ? ORDER BY created_at ASC', [
-          this.namespace,
-        ])
-        .map(mapDecisionRow);
-      const artifacts = snapshotDb
-        .all('SELECT * FROM artifacts WHERE namespace_id = ? ORDER BY created_at ASC', [
-          this.namespace,
-        ])
-        .map(mapArtifactRow);
-      const runtimeRoutes = snapshotDb
-        .all('SELECT * FROM runtime_routes WHERE namespace_id = ? ORDER BY created_at ASC', [
-          this.namespace,
-        ])
-        .map(mapRuntimeRouteRow);
+      const profileRows = snapshotDb.all('SELECT * FROM profiles WHERE namespace_id = ?', [this.namespace]).map(mapProfileRow);
+      const projects = snapshotDb.all('SELECT * FROM projects WHERE namespace_id = ? ORDER BY created_at ASC', [this.namespace]).map(mapProjectRow);
+      const tasks = snapshotDb.all('SELECT * FROM tasks WHERE namespace_id = ? ORDER BY created_at ASC', [this.namespace]).map(mapTaskRow);
+      const memories = snapshotDb.all('SELECT * FROM memories WHERE namespace_id = ? ORDER BY created_at ASC', [this.namespace]).map(mapMemoryRow);
+      const decisions = snapshotDb.all('SELECT * FROM decisions WHERE namespace_id = ? ORDER BY created_at ASC', [this.namespace]).map(mapDecisionRow);
+      const artifacts = snapshotDb.all('SELECT * FROM artifacts WHERE namespace_id = ? ORDER BY created_at ASC', [this.namespace]).map(mapArtifactRow);
+      const runtimeRoutes = snapshotDb.all('SELECT * FROM runtime_routes WHERE namespace_id = ? ORDER BY created_at ASC', [this.namespace]).map(mapRuntimeRouteRow);
       const capabilityObservations = snapshotDb
-        .all(
-          'SELECT * FROM capability_observations WHERE namespace_id = ? ORDER BY measured_at ASC',
-          [this.namespace]
-        )
+        .all('SELECT * FROM capability_observations WHERE namespace_id = ? ORDER BY measured_at ASC', [this.namespace])
         .map((r) => this.attachFreshness(mapCapabilityObservationRow(r), now));
-      const knowledgeNavigation = snapshotDb
-        .all('SELECT * FROM knowledge_navigation WHERE namespace_id = ? ORDER BY updated_at ASC', [
-          this.namespace,
-        ])
-        .map(mapKnowledgeNavigationRow);
-      const receipts = snapshotDb
-        .all('SELECT * FROM receipts WHERE namespace_id = ? ORDER BY timestamp ASC', [
-          this.namespace,
-        ])
-        .map(mapReceiptRow);
+      const knowledgeNavigation = snapshotDb.all('SELECT * FROM knowledge_navigation WHERE namespace_id = ? ORDER BY updated_at ASC', [this.namespace]).map(mapKnowledgeNavigationRow);
+      const receipts = snapshotDb.all('SELECT * FROM receipts WHERE namespace_id = ? ORDER BY timestamp ASC', [this.namespace]).map(mapReceiptRow);
 
       const redactedData = redactSecrets({
         profile: profileRows[0] ?? null,
@@ -3407,18 +2461,15 @@ export class PcmService {
         receipts,
       });
 
-      const dataChecksum = crypto
-        .createHash('sha256')
-        .update(JSON.stringify(redactedData), 'utf8')
-        .digest('hex');
+      const dataChecksum = crypto.createHash('sha256').update(canonicalizeJson(redactedData), 'utf8').digest('hex');
 
       const manifest = {
         format: 'ZyroG2i_PCM_Namespace_Snapshot',
-        format_version: '2.0.0',
+        format_version: '3.0.0',
         schema_version: schemaStatus.current_version,
         sqlite_version: schemaStatus.sqlite_version,
         applied_migrations: schemaStatus.applied_migrations,
-        consistent_snapshot_method: 'sqlite_online_backup_api',
+        consistent_snapshot_method: 'node_sqlite_online_backup_api',
         namespace_id: this.namespace,
         exported_at: now,
         redaction_applied: true,
@@ -3438,19 +2489,13 @@ export class PcmService {
         },
       };
 
-      const snapshotPayload = {
-        manifest,
-        data: redactedData,
-      };
-
       const filename = `pcm-snapshot-${this.namespace}-${safeLabel}-${safeTs}-${shortId}.json`;
-      const finalFilePath = path.join(this.config.exportDir, filename);
+      const finalFilePath = path.resolve(realExportDir, filename);
+      if (!finalFilePath.startsWith(realExportDir + path.sep)) {
+        throw new PcmError('PATH_NOT_ALLOWED', 'Resolved export path escapes PCM_EXPORT_DIR');
+      }
       const tempJsonPath = `${finalFilePath}.tmp`;
-
-      fs.writeFileSync(tempJsonPath, JSON.stringify(snapshotPayload, null, 2), {
-        encoding: 'utf8',
-        mode: 0o600,
-      });
+      fs.writeFileSync(tempJsonPath, JSON.stringify({ manifest, data: redactedData }, null, 2), { encoding: 'utf8', mode: 0o600 });
       fs.renameSync(tempJsonPath, finalFilePath);
 
       const receipt = this.receiptAppend({
@@ -3458,24 +2503,17 @@ export class PcmService {
         operation: 'snapshot_export',
         outcome: 'success',
         summary: `Exported consistent namespace snapshot "${filename}" (${dataChecksum.slice(0, 12)})`,
-        metadata: {
-          filename,
-          schema_version: manifest.schema_version,
-          entity_counts: manifest.entity_counts,
-          data_checksum_sha256: dataChecksum,
-        },
+        metadata: { filename, schema_version: manifest.schema_version, entity_counts: manifest.entity_counts, data_checksum_sha256: dataChecksum },
       });
 
       return {
         filename,
-        export_path: finalFilePath,
+        ...(this.exposeHostPaths ? { export_path: finalFilePath } : {}),
         manifest,
         receipt_id: receipt.id,
       };
     } finally {
-      if (snapshotDb) {
-        snapshotDb.close();
-      }
+      if (snapshotDb) snapshotDb.close();
       for (const suffix of ['', '-wal', '-shm', '-journal']) {
         const p = `${tempSqliteSnapshotPath}${suffix}`;
         if (fs.existsSync(p)) {
