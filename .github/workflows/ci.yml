@@ -9,6 +9,7 @@ on:
 jobs:
   build-typecheck-test:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -19,10 +20,18 @@ jobs:
           node-version: '22'
 
       - name: Install dependencies
-        run: if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+        id: install
+        run: |
+          if [ -f package-lock.json ]; then
+            echo "missing_lock=false" >> "$GITHUB_OUTPUT"
+            npm ci --no-audit --no-fund
+          else
+            echo "missing_lock=true" >> "$GITHUB_OUTPUT"
+            npm install --no-audit --no-fund
+          fi
 
       - name: Upload generated package-lock.json (when not yet committed)
-        if: hashFiles('package-lock.json') == ''
+        if: steps.install.outputs.missing_lock == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: package-lock

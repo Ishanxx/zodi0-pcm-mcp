@@ -27,9 +27,11 @@ test('MCP stdio client handshakes, exposes 30 tools, persists across restart, an
     PCM_LOG_LEVEL: 'info',
   };
 
+  let c1: Client | null = null;
+  let c2: Client | null = null;
   try {
     const t1 = new StdioClientTransport({ command: process.execPath, args: [serverEntry, '--transport', 'stdio'], env: envVars });
-    const c1 = new Client({ name: 'stdio-test-1', version: '3.0.0' }, { capabilities: {} });
+    c1 = new Client({ name: 'stdio-test-1', version: '3.0.0' }, { capabilities: {} });
     await c1.connect(t1);
 
     const tools = await c1.listTools();
@@ -39,7 +41,7 @@ test('MCP stdio client handshakes, exposes 30 tools, persists across restart, an
     const health = parseToolResult(await c1.callTool({ name: 'pcm_health', arguments: {} }));
     assert.equal(health.ok, true);
     assert.equal(health.data.namespace, 'prod_zyro_ns');
-    assert.equal(health.data.schema.current_version, 2);
+    assert.equal(health.data.schema.current_version, 3);
 
     const proj = parseToolResult(await c1.callTool({ name: 'pcm_project_create', arguments: SYNTHETIC_FIXTURES.projectAlpha }));
     assert.equal(proj.ok, true);
@@ -51,17 +53,21 @@ test('MCP stdio client handshakes, exposes 30 tools, persists across restart, an
     assert.equal(task.ok, true);
     const taskId = task.data.entity.id;
     await c1.close();
+    c1 = null;
 
     // Restart process against same PCM_DATA_DIR
     const t2 = new StdioClientTransport({ command: process.execPath, args: [serverEntry, '--transport', 'stdio'], env: envVars });
-    const c2 = new Client({ name: 'stdio-test-2', version: '3.0.0' }, { capabilities: {} });
+    c2 = new Client({ name: 'stdio-test-2', version: '3.0.0' }, { capabilities: {} });
     await c2.connect(t2);
 
     const resumedProj = parseToolResult(await c2.callTool({ name: 'pcm_project_get', arguments: { id: projectId } }));
     assert.equal(resumedProj.ok, true);
     assert.deepEqual(resumedProj.data.task_ids, [taskId]);
     await c2.close();
+    c2 = null;
   } finally {
+    if (c1) await c1.close().catch(() => {});
+    if (c2) await c2.close().catch(() => {});
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }
 });
