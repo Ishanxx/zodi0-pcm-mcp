@@ -31,15 +31,29 @@ export function isAllowedHost(req: http.IncomingMessage, config: PcmConfig): boo
   });
 }
 
-export function applySecurityHeaders(res: http.ServerResponse, isHtml = false): void {
+export const OAUTH_FORM_ACTION_CSP =
+  "'self' https: https://claude.ai https://chatgpt.com https://chat.openai.com https://grok.com https://x.ai https://gemini.google.com https://antigravity.google https://antigravity.google.com http://127.0.0.1:* http://localhost:*";
+
+export interface HtmlSecurityOptions {
+  scriptSrc?: string;
+  formAction?: string;
+}
+
+export function applySecurityHeaders(
+  res: http.ServerResponse,
+  isHtml = false,
+  htmlOptions?: HtmlSecurityOptions
+): void {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.setHeader('Cache-Control', 'no-store');
   if (isHtml) {
+    const scriptSrc = htmlOptions?.scriptSrc ?? "'self'";
+    const formAction = htmlOptions?.formAction ?? OAUTH_FORM_ACTION_CSP;
     res.setHeader(
       'Content-Security-Policy',
-      "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; form-action 'self' https: http://127.0.0.1:* http://localhost:*; frame-ancestors 'none'; base-uri 'none'"
+      `default-src 'none'; style-src 'unsafe-inline'; script-src ${scriptSrc}; connect-src 'self'; img-src 'self' data:; form-action ${formAction}; frame-ancestors 'none'; base-uri 'none'`
     );
   }
 }
@@ -98,9 +112,10 @@ export function sendHtml(
   res: http.ServerResponse,
   statusCode: number,
   html: string,
-  extraHeaders?: Record<string, string>
+  extraHeaders?: Record<string, string>,
+  htmlOptions?: HtmlSecurityOptions
 ): void {
-  applySecurityHeaders(res, true);
+  applySecurityHeaders(res, true, htmlOptions);
   res.statusCode = statusCode;
   res.setHeader('Content-Type', 'text/html; charset=utf-8');
   if (extraHeaders) {
@@ -109,6 +124,23 @@ export function sendHtml(
     }
   }
   res.end(html);
+}
+
+export function sendJavaScript(
+  res: http.ServerResponse,
+  statusCode: number,
+  js: string,
+  extraHeaders?: Record<string, string>
+): void {
+  applySecurityHeaders(res, false);
+  res.statusCode = statusCode;
+  res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+  if (extraHeaders) {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      res.setHeader(k, v);
+    }
+  }
+  res.end(js);
 }
 
 export function sendUnauthorizedWithMetadata(

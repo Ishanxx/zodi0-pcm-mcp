@@ -107,6 +107,8 @@ export interface ProvenanceInfo {
   actor?: string;
   recorded_reason?: string;
   external_ref?: string;
+  created_by?: string;
+  last_updated_by?: string;
 }
 
 export interface UserProfile {
@@ -154,6 +156,7 @@ export interface ProjectRecord {
   objectives: string[];
   constraints: string[];
   status: ProjectStatus;
+  merged_into_project_id: string | null;
   version: number;
   provenance: ProvenanceInfo | null;
   created_at: string;
@@ -225,6 +228,7 @@ export interface DecisionRecord {
   id: string;
   namespace_id: string;
   task_id: string;
+  project_id: string | null;
   state_version_observed: number;
   objective: string;
   options: DecisionOption[];
@@ -258,6 +262,7 @@ export interface RuntimeRouteRecord {
   id: string;
   namespace_id: string;
   task_id: string;
+  project_id: string | null;
   route_summary: string;
   status: RuntimeRouteStatus;
   assessment_confidence: number | null;
@@ -272,6 +277,7 @@ export interface RuntimeRouteRecord {
 export interface CapabilityObservationRecord {
   id: string;
   namespace_id: string;
+  project_id: string | null;
   machine_or_runtime_id: string;
   kind: CapabilityObservationKind;
   backend: string | null;

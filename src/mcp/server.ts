@@ -14,6 +14,8 @@ import { executeToolCall, getToolsForProfile } from './tools.js';
 
 export interface PcmMcpServerOptions {
   profile?: ToolProfile;
+  extraTools?: readonly string[];
+  disabledTools?: readonly string[];
   grantedScopes?: readonly string[];
 }
 
@@ -22,6 +24,8 @@ export function createMcpProtocolServer(
   options?: PcmMcpServerOptions
 ): Server {
   const profile = options?.profile ?? service.config.toolProfile;
+  const extraTools = options?.extraTools ?? service.config.extraTools;
+  const disabledTools = options?.disabledTools ?? service.config.disabledTools;
 
   const server = new Server(
     {
@@ -36,7 +40,7 @@ export function createMcpProtocolServer(
   );
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
-    const tools = getToolsForProfile(profile);
+    const tools = getToolsForProfile(profile, { extraTools, disabledTools });
     return {
       tools: tools.map((t) => ({
         name: t.name,
@@ -54,6 +58,8 @@ export function createMcpProtocolServer(
     const rawArgs = request.params.arguments ?? {};
     return executeToolCall(service, toolName, rawArgs, {
       profile,
+      extraTools,
+      disabledTools,
       grantedScopes: options?.grantedScopes,
     });
   });

@@ -46,6 +46,7 @@ function normalizeAcceptHeader(req: http.IncomingMessage): void {
 function resolveProfileParam(url: URL, fallback: ToolProfile): ToolProfile {
   const q = url.searchParams.get('profile')?.toLowerCase().trim();
   if (q === 'core') return 'core';
+  if (q === 'standard') return 'standard';
   if (q === 'full') return 'full';
   return fallback;
 }
@@ -224,6 +225,7 @@ export async function handleMcpHttpRoute(
   const isInitialize = rpcMsg.method === 'initialize';
 
   let activeSessionId: string | null = incomingSessionId;
+  let sessionClientName: string | null = null;
   let effectiveProfile: ToolProfile = resolveProfileParam(url, config.toolProfile);
 
   if (isInitialize) {
@@ -236,6 +238,7 @@ export async function handleMcpHttpRoute(
       protocolVersion: rpcMsg.params?.protocolVersion ?? null,
     });
     activeSessionId = sessionRow.session_id;
+    sessionClientName = sessionRow.client_name;
   } else if (incomingSessionId) {
     // Transparent sleep/wake & restart session rehydration straight from SQLite!
     const existing = authService.validateAndTouchMcpSession(incomingSessionId, principal);
@@ -251,6 +254,7 @@ export async function handleMcpHttpRoute(
       effectiveProfile = existing.tool_profile;
     }
     activeSessionId = existing.session_id;
+    sessionClientName = existing.client_name;
   }
 
   normalizeAcceptHeader(req);
@@ -260,10 +264,26 @@ export async function handleMcpHttpRoute(
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('X-Content-Type-Options', 'nosniff');
 
-  // Principal-scoped PCM service: remote callers never see host filesystem paths.
+  const actorDisplay =
+    sessionClientName ||
+    principal.clientName ||
+    principal.clientId ||
+    principal.authMethod;
+
+  // Principal-scoped PCM service: remote callers never see host filesystem paths and cannot spoof verified_actor.
   const scopedService = new PcmService(db, config, logger, {
     namespace: principal.namespaceId,
     exposeHostPaths: false,
+    actorIdentity: {
+      display: actorDisplay.slice(0, 128),
+      auth_method: principal.authMethod,
+      session_client_name: sessionClientName,
+      client_name: principal.clientName,
+      client_id: principal.clientId,
+      credential_id: principal.credentialId,
+      ...(principal.authMethod === 'api_key' ? { api_key_label: principal.clientName } : {}),
+      user_email: principal.email,
+    },
   });
 
   // Per-request stateless StreamableHTTPServerTransport guarantees:
@@ -271,6 +291,8 @@ export async function handleMcpHttpRoute(
   // 2) Zero "Already connected to a transport" collisions under concurrent calls
   const server = createMcpProtocolServer(scopedService, {
     profile: effectiveProfile,
+    extraTools: config.extraTools,
+    disabledTools: config.disabledTools,
     grantedScopes: principal.scopes,
   });
   const transport = new StreamableHTTPServerTransport({

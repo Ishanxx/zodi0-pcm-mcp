@@ -4,6 +4,7 @@ import { PcmError } from '../domain/errors.js';
 import { AGENT_CAPABILITY_SUMMARY, SUPPORTED_SCOPES } from '../mcp/scopes.js';
 import type { AuthService } from '../services/auth-service.js';
 import {
+  OAUTH_FORM_ACTION_CSP,
   escapeHtml,
   extractBasicCredentials,
   parseCookies,
@@ -14,6 +15,13 @@ import {
 } from './utils.js';
 
 export const ADMIN_COOKIE_NAME = 'pcm_admin_session';
+
+function sendConsentHtml(res: http.ServerResponse, statusCode: number, html: string): void {
+  sendHtml(res, statusCode, html, undefined, {
+    scriptSrc: "'none'",
+    formAction: OAUTH_FORM_ACTION_CSP,
+  });
+}
 
 function renderConsentPage(params: {
   clientName: string;
@@ -208,7 +216,7 @@ export async function handleOAuthRoute(
       const cookies = parseCookies(req);
       const admin = authService.verifyAdminSession(cookies[ADMIN_COOKIE_NAME]);
 
-      sendHtml(
+      sendConsentHtml(
         res,
         200,
         renderConsentPage({
@@ -286,7 +294,7 @@ export async function handleOAuthRoute(
     if (admin) {
       const providedCsrf = String(body.csrf_token ?? '');
       if (!providedCsrf || providedCsrf !== admin.csrfToken) {
-        sendHtml(
+        sendConsentHtml(
           res,
           403,
           renderConsentPage({
@@ -312,7 +320,7 @@ export async function handleOAuthRoute(
       const password = String(body.password ?? '');
       user = authService.authenticateLocalUser(email, password);
       if (!user) {
-        sendHtml(
+        sendConsentHtml(
           res,
           401,
           renderConsentPage({

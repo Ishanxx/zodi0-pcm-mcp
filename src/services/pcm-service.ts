@@ -89,11 +89,24 @@ export interface MutationResult<T> {
   entity: T;
   receipt: ReceiptRecord;
   idempotent_replay: boolean;
+  [key: string]: unknown;
+}
+
+export interface VerifiedActorIdentity {
+  display: string;
+  auth_method: 'oauth' | 'api_key' | 'stdio' | 'system';
+  session_client_name?: string | null;
+  client_name?: string | null;
+  client_id?: string | null;
+  credential_id?: string | null;
+  api_key_label?: string | null;
+  user_email?: string | null;
 }
 
 export interface PcmServiceOptions {
   namespace?: string;
   exposeHostPaths?: boolean;
+  actorIdentity?: VerifiedActorIdentity;
 }
 
 const DEFAULT_STALE_THRESHOLDS_SECONDS: Record<string, number> = {
@@ -118,10 +131,25 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+function computeChangedFields(
+  before: Record<string, unknown>,
+  after: Record<string, unknown>,
+  keys: readonly string[]
+): string[] {
+  const changed: string[] = [];
+  for (const key of keys) {
+    if (canonicalizeJson(before[key]) !== canonicalizeJson(after[key])) {
+      changed.push(key);
+    }
+  }
+  return changed;
+}
+
 export class PcmService {
   public readonly db: SqliteDatabase;
   public readonly config: PcmConfig;
   public readonly logger: StderrLogger;
+  public readonly actorIdentity: VerifiedActorIdentity;
   private readonly boundNamespace: string;
   private readonly exposeHostPaths: boolean;
 
@@ -136,6 +164,10 @@ export class PcmService {
     this.boundNamespace = options?.namespace ?? config.namespace;
     this.exposeHostPaths = options?.exposeHostPaths ?? config.transport === 'stdio';
     this.logger = logger ?? new DefaultLogger(config.logLevel, this.boundNamespace);
+    this.actorIdentity = options?.actorIdentity ?? {
+      display: this.exposeHostPaths ? 'stdio:local' : 'system:internal',
+      auth_method: this.exposeHostPaths ? 'stdio' : 'system',
+    };
   }
 
   public get namespace(): string {
@@ -161,6 +193,37 @@ export class PcmService {
     return this.boundNamespace === this.config.namespace
       ? this.config.exportDir
       : path.join(this.config.exportDir, this.boundNamespace);
+  }
+
+  private resolveActorAttribution(rawInput: Record<string, unknown>): string {
+    const callerLabel = assertOptionalString(rawInput.actor_attribution, 'actor_attribution', MAX_SHORT_TEXT_LENGTH);
+    if (callerLabel && callerLabel.trim().length > 0) {
+      return callerLabel.trim();
+    }
+    return this.actorIdentity.display;
+  }
+
+  private buildVerifiedActorMetadata(): Record<string, unknown> {
+    const meta: Record<string, unknown> = {
+      auth_method: this.actorIdentity.auth_method,
+      display: this.actorIdentity.display,
+    };
+    if (this.actorIdentity.session_client_name) {
+      meta.mcp_client_name = this.actorIdentity.session_client_name;
+    }
+    if (this.actorIdentity.client_name) {
+      meta.client_name = this.actorIdentity.client_name;
+    }
+    if (this.actorIdentity.client_id) {
+      meta.client_id = this.actorIdentity.client_id;
+    }
+    if (this.actorIdentity.api_key_label) {
+      meta.api_key_label = this.actorIdentity.api_key_label;
+    }
+    if (this.actorIdentity.credential_id) {
+      meta.credential_id = this.actorIdentity.credential_id;
+    }
+    return meta;
   }
 
   private validateProvenance(raw: unknown): ProvenanceInfo | null {
@@ -192,6 +255,26 @@ export class PcmService {
             ),
           }
         : {}),
+    };
+  }
+
+  private applyCreateProvenance(raw: unknown): ProvenanceInfo {
+    const base = this.validateProvenance(raw) ?? {};
+    return {
+      ...base,
+      created_by: this.actorIdentity.display,
+      last_updated_by: this.actorIdentity.display,
+    };
+  }
+
+  private applyUpdateProvenance(existing: ProvenanceInfo | null, raw: unknown): ProvenanceInfo {
+    const validated = raw !== undefined ? this.validateProvenance(raw) : null;
+    const createdBy = existing?.created_by ?? this.actorIdentity.display;
+    return {
+      ...(existing ?? {}),
+      ...(validated ?? {}),
+      created_by: createdBy,
+      last_updated_by: this.actorIdentity.display,
     };
   }
 
@@ -239,6 +322,9 @@ export class PcmService {
       artifactRefs?: string[];
       stateVersions?: Record<string, number>;
       metadata?: Record<string, unknown>;
+      changedFields?: string[];
+      changeSummary?: string | null;
+      extraResult?: Record<string, unknown>;
     };
   }): MutationResult<T> {
     const { operation, eventType, rawInput, mutate } = params;
@@ -246,7 +332,11 @@ export class PcmService {
 
     const idempotencyKey = assertOptionalString(rawInput.idempotency_key, 'idempotency_key', MAX_SHORT_TEXT_LENGTH);
     const correlationId = assertOptionalString(rawInput.correlation_id, 'correlation_id', MAX_SHORT_TEXT_LENGTH);
-    const actorAttribution = assertOptionalString(rawInput.actor_attribution, 'actor_attribution', MAX_SHORT_TEXT_LENGTH);
+    const actorAttribution = this.resolveActorAttribution(rawInput);
+    const callerChangeSummary = assertOptionalString(rawInput.change_summary, 'change_summary', MAX_POINTER_TEXT_LENGTH);
+    if (callerChangeSummary) {
+      assertNoSecrets(callerChangeSummary, 'change_summary');
+    }
     const payloadHash = idempotencyKey ? computePayloadHash(operation, rawInput) : null;
 
     return this.db.transaction(() => {
@@ -269,8 +359,12 @@ export class PcmService {
               { idempotency_key: idempotencyKey, existing_operation: existingKey.operation, requested_operation: operation }
             );
           }
-          const cached = JSON.parse(existingKey.response_json) as { entity: T; receipt: ReceiptRecord };
-          return { entity: cached.entity, receipt: cached.receipt, idempotent_replay: true };
+          const cached = JSON.parse(existingKey.response_json) as {
+            entity: T;
+            receipt: ReceiptRecord;
+            extraResult?: Record<string, unknown>;
+          };
+          return { ...(cached.extraResult ?? {}), entity: cached.entity, receipt: cached.receipt, idempotent_replay: true };
         }
       }
 
@@ -279,7 +373,21 @@ export class PcmService {
 
       const receiptId = this.newId('rcpt');
       const safeSummary = redactSecrets(mutationOut.summary);
-      const safeMetadata = mutationOut.metadata ? redactSecrets(mutationOut.metadata) : null;
+      const baseMeta = mutationOut.metadata ? redactSecrets(mutationOut.metadata) : {};
+      const finalChangeSummary = callerChangeSummary
+        ? redactSecrets(callerChangeSummary)
+        : mutationOut.changeSummary
+          ? redactSecrets(mutationOut.changeSummary)
+          : null;
+      const mergedMetadata: Record<string, unknown> = {
+        ...baseMeta,
+        ...(mutationOut.changedFields && mutationOut.changedFields.length > 0
+          ? { changed_fields: mutationOut.changedFields }
+          : {}),
+        ...(finalChangeSummary ? { change_summary: finalChangeSummary } : {}),
+        // Always last so caller-supplied metadata or actor_attribution can never overwrite/hide server-verified identity.
+        verified_actor: this.buildVerifiedActorMetadata(),
+      };
 
       this.db.run(
         `INSERT INTO receipts (
@@ -303,7 +411,7 @@ export class PcmService {
           JSON.stringify(mutationOut.evidenceRefs ?? []),
           JSON.stringify(mutationOut.artifactRefs ?? []),
           mutationOut.stateVersions ? JSON.stringify(mutationOut.stateVersions) : null,
-          safeMetadata ? JSON.stringify(safeMetadata) : null,
+          JSON.stringify(mergedMetadata),
         ]
       );
 
@@ -327,14 +435,18 @@ export class PcmService {
             operation,
             payloadHash,
             receiptId,
-            JSON.stringify({ entity: mutationOut.entity, receipt }),
+            JSON.stringify({
+              entity: mutationOut.entity,
+              receipt,
+              ...(mutationOut.extraResult ? { extraResult: mutationOut.extraResult } : {}),
+            }),
             now,
             mutationOut.entityId ?? null,
           ]
         );
       }
 
-      return { entity: mutationOut.entity, receipt, idempotent_replay: false };
+      return { ...(mutationOut.extraResult ?? {}), entity: mutationOut.entity, receipt, idempotent_replay: false };
     });
   }
 
@@ -521,6 +633,8 @@ export class PcmService {
           summary: `Updated user profile (${touchedFields.join(', ')}) to v${next.version}`,
           stateVersions: { profile: next.version },
           metadata: { updated_fields: touchedFields },
+          changedFields: touchedFields,
+          changeSummary: `Updated profile fields: ${touchedFields.join(', ')}`,
         };
       },
     });
@@ -553,10 +667,24 @@ export class PcmService {
 
     const content = assertNonEmptyString(input.content, 'content', MAX_TEXT_LENGTH);
     const type = assertEnum(input.type, MEMORY_TYPES, 'type');
-    const scope = assertEnum(input.scope, MEMORY_SCOPES, 'scope');
-    const projectId = assertOptionalString(input.project_id, 'project_id', MAX_SHORT_TEXT_LENGTH);
+    let projectId = assertOptionalString(input.project_id, 'project_id', MAX_SHORT_TEXT_LENGTH);
     const taskId = assertOptionalString(input.task_id, 'task_id', MAX_SHORT_TEXT_LENGTH);
-    if (scope === 'project' && !projectId) {
+    const scope =
+      input.scope !== undefined && input.scope !== null
+        ? assertEnum(input.scope, MEMORY_SCOPES, 'scope')
+        : taskId
+          ? 'task'
+          : projectId
+            ? 'project'
+            : 'user';
+
+    if (scope === 'user' && (projectId || taskId)) {
+      throw new PcmError(
+        'INVALID_INPUT',
+        'scope="user" memories are strictly global and cannot be linked to project_id or task_id. Use scope="task" or scope="project".'
+      );
+    }
+    if (scope === 'project' && !projectId && !taskId) {
       throw new PcmError('INVALID_INPUT', 'project_id is required when memory scope is "project"');
     }
     if (scope === 'task' && !taskId) {
@@ -571,15 +699,30 @@ export class PcmService {
         ? assertEnum(input.privacy_classification, PRIVACY_CLASSIFICATIONS, 'privacy_classification')
         : 'internal';
     const expiresAt = assertOptionalString(input.expires_at, 'expires_at', 64);
-    const provenance = this.validateProvenance(input.provenance);
+    const provenance = this.applyCreateProvenance(input.provenance);
 
     return this.executeWriteWithReceipt({
       operation: 'memory_create',
       eventType: 'memory.created',
       rawInput: input,
       mutate: (now) => {
+        if (taskId) {
+          this.assertEntityInNamespace('tasks', taskId, 'Task');
+          const taskRow = this.db.get<{ project_id: string | null }>(
+            'SELECT project_id FROM tasks WHERE id = ? AND namespace_id = ?',
+            [taskId, this.namespace]
+          );
+          if (taskRow?.project_id) {
+            if (projectId && projectId !== taskRow.project_id) {
+              throw new PcmError('INVALID_INPUT', `Task "${taskId}" belongs to a different project ("${taskRow.project_id}")`);
+            }
+            projectId = taskRow.project_id;
+          }
+        }
+        if (scope === 'project' && !projectId) {
+          throw new PcmError('INVALID_INPUT', 'project_id is required when memory scope is "project" and linked task has no project_id');
+        }
         if (projectId) this.assertEntityInNamespace('projects', projectId, 'Project');
-        if (taskId) this.assertEntityInNamespace('tasks', taskId, 'Task');
 
         const id =
           input.id !== undefined ? assertNonEmptyString(input.id, 'id', MAX_SHORT_TEXT_LENGTH) : this.newId('mem');
@@ -628,7 +771,7 @@ export class PcmService {
             record.expires_at,
             record.status,
             record.version,
-            record.provenance ? JSON.stringify(record.provenance) : null,
+            JSON.stringify(record.provenance),
             record.created_at,
             record.updated_at,
           ]
@@ -649,6 +792,7 @@ export class PcmService {
             content_length: record.content.length,
             tags_count: record.tags.length,
           },
+          changedFields: ['content', 'type', 'scope', ...(projectId ? ['project_id'] : []), ...(taskId ? ['task_id'] : []), ...(tags.length > 0 ? ['tags'] : [])],
         };
       },
     });
@@ -767,15 +911,21 @@ export class PcmService {
             input.source_type !== undefined ? assertOptionalString(input.source_type, 'source_type', MAX_SHORT_TEXT_LENGTH) : current.source_type,
           source_ref:
             input.source_ref !== undefined ? assertOptionalString(input.source_ref, 'source_ref', MAX_SHORT_TEXT_LENGTH) : current.source_ref,
+          provenance: this.applyUpdateProvenance(current.provenance, input.provenance),
           version: current.version + 1,
           updated_at: now,
         };
+        const changedFields = computeChangedFields(
+          current as unknown as Record<string, unknown>,
+          updated as unknown as Record<string, unknown>,
+          ['content', 'type', 'tags', 'confidence', 'status', 'privacy_classification', 'expires_at', 'source_type', 'source_ref']
+        );
 
         const res = this.db.run(
           `UPDATE memories
            SET content = ?, type = ?, tags_json = ?, confidence = ?, status = ?,
                privacy_classification = ?, expires_at = ?, source_type = ?, source_ref = ?,
-               version = ?, updated_at = ?
+               provenance_json = ?, version = ?, updated_at = ?
            WHERE id = ? AND namespace_id = ? AND version = ?`,
           [
             updated.content,
@@ -787,6 +937,7 @@ export class PcmService {
             updated.expires_at,
             updated.source_type,
             updated.source_ref,
+            JSON.stringify(updated.provenance),
             updated.version,
             updated.updated_at,
             id,
@@ -810,6 +961,11 @@ export class PcmService {
             status: updated.status,
             content_length: updated.content.length,
           },
+          changedFields,
+          changeSummary:
+            changedFields.length > 0
+              ? `Updated fields: ${changedFields.join(', ')}${current.status !== updated.status ? ` (status ${current.status}->${updated.status})` : ''}`
+              : 'No content field changes (version bumped)',
         };
       },
     });
@@ -925,7 +1081,7 @@ export class PcmService {
     const objectives = assertStringArray(input.objectives, 'objectives');
     const constraints = assertStringArray(input.constraints, 'constraints');
     const status = input.status !== undefined ? assertEnum(input.status, PROJECT_STATUS_VALUES, 'status') : 'active';
-    const provenance = this.validateProvenance(input.provenance);
+    const provenance = this.applyCreateProvenance(input.provenance);
 
     return this.executeWriteWithReceipt({
       operation: 'project_create',
@@ -944,6 +1100,7 @@ export class PcmService {
           objectives,
           constraints,
           status,
+          merged_into_project_id: null,
           version: 1,
           provenance,
           created_at: now,
@@ -963,7 +1120,7 @@ export class PcmService {
             JSON.stringify(record.constraints),
             record.status,
             record.version,
-            record.provenance ? JSON.stringify(record.provenance) : null,
+            JSON.stringify(record.provenance),
             record.created_at,
             record.updated_at,
           ]
@@ -974,6 +1131,8 @@ export class PcmService {
           projectId: record.id,
           summary: `Created project "${record.name}" (${record.id}) v1`,
           stateVersions: { [`project:${record.id}`]: record.version },
+          changedFields: ['name', 'status', ...(description ? ['description'] : []), ...(objectives.length > 0 ? ['objectives'] : []), ...(constraints.length > 0 ? ['constraints'] : [])],
+          changeSummary: `Created project "${record.name}"`,
         };
       },
     });
@@ -1057,10 +1216,15 @@ export class PcmService {
           objectives: input.objectives !== undefined ? assertStringArray(input.objectives, 'objectives') : current.objectives,
           constraints: input.constraints !== undefined ? assertStringArray(input.constraints, 'constraints') : current.constraints,
           status: input.status !== undefined ? assertEnum(input.status, PROJECT_STATUS_VALUES, 'status') : current.status,
-          provenance: input.provenance !== undefined ? this.validateProvenance(input.provenance) : current.provenance,
+          provenance: this.applyUpdateProvenance(current.provenance, input.provenance),
           version: current.version + 1,
           updated_at: now,
         };
+        const changedFields = computeChangedFields(
+          current as unknown as Record<string, unknown>,
+          updated as unknown as Record<string, unknown>,
+          ['name', 'description', 'objectives', 'constraints', 'status']
+        );
         const res = this.db.run(
           `UPDATE projects
            SET name = ?, description = ?, objectives_json = ?, constraints_json = ?,
@@ -1072,7 +1236,7 @@ export class PcmService {
             JSON.stringify(updated.objectives),
             JSON.stringify(updated.constraints),
             updated.status,
-            updated.provenance ? JSON.stringify(updated.provenance) : null,
+            JSON.stringify(updated.provenance),
             updated.version,
             updated.updated_at,
             id,
@@ -1088,9 +1252,954 @@ export class PcmService {
           projectId: updated.id,
           summary: `Updated project "${updated.name}" (${updated.id}) to v${updated.version}`,
           stateVersions: { [`project:${updated.id}`]: updated.version },
+          changedFields,
+          changeSummary:
+            changedFields.length > 0
+              ? `Updated project fields: ${changedFields.join(', ')}${current.status !== updated.status ? ` (status ${current.status}->${updated.status})` : ''}`
+              : 'No project field changes (version bumped)',
         };
       },
     });
+  }
+
+  public projectMerge(rawInput: Record<string, unknown>): MutationResult<{
+    source_project: ProjectRecord;
+    target_project: ProjectRecord;
+    moved_counts: {
+      tasks: number;
+      memories: number;
+      decisions: number;
+      artifacts: number;
+      runtime_routes: number;
+      capability_observations: number;
+    };
+  }> {
+    const input = assertObject(rawInput, 'project_merge');
+    assertNoCallerNamespaceSpoofing(input, this.namespace);
+    assertNoSecrets(input, 'project_merge');
+
+    const sourceId = assertNonEmptyString(input.source_project_id, 'source_project_id', MAX_SHORT_TEXT_LENGTH);
+    const targetId = assertNonEmptyString(input.target_project_id, 'target_project_id', MAX_SHORT_TEXT_LENGTH);
+    if (sourceId === targetId) {
+      throw new PcmError('INVALID_INPUT', 'Cannot merge a project into itself (source_project_id === target_project_id)');
+    }
+    const expectedSourceVersion = assertExpectedVersion(input.expected_source_version, 'expected_source_version');
+    const expectedTargetVersion = assertExpectedVersion(input.expected_target_version, 'expected_target_version');
+    const mergeObjectives = input.merge_objectives !== false;
+    const mergeConstraints = input.merge_constraints !== false;
+
+    return this.executeWriteWithReceipt({
+      operation: 'project_merge',
+      eventType: 'project.merged',
+      rawInput: input,
+      mutate: (now) => {
+        this.assertEntityInNamespace('projects', sourceId, 'Source Project');
+        this.assertEntityInNamespace('projects', targetId, 'Target Project');
+
+        const sourceRow = this.db.get('SELECT * FROM projects WHERE id = ? AND namespace_id = ?', [sourceId, this.namespace]);
+        const targetRow = this.db.get('SELECT * FROM projects WHERE id = ? AND namespace_id = ?', [targetId, this.namespace]);
+        if (!sourceRow || !targetRow) {
+          throw new PcmError('NOT_FOUND', 'Source or target project was not found');
+        }
+        const source = mapProjectRow(sourceRow);
+        const target = mapProjectRow(targetRow);
+
+        if (source.version !== expectedSourceVersion) {
+          throw new PcmError(
+            'VERSION_CONFLICT',
+            `Source project "${sourceId}" version conflict: expected=${expectedSourceVersion}, actual=${source.version}`,
+            { id: sourceId, expected_version: expectedSourceVersion, actual_version: source.version }
+          );
+        }
+        if (target.version !== expectedTargetVersion) {
+          throw new PcmError(
+            'VERSION_CONFLICT',
+            `Target project "${targetId}" version conflict: expected=${expectedTargetVersion}, actual=${target.version}`,
+            { id: targetId, expected_version: expectedTargetVersion, actual_version: target.version }
+          );
+        }
+        if (source.merged_into_project_id) {
+          throw new PcmError(
+            'CONFLICT',
+            `Source project "${sourceId}" was already merged into "${source.merged_into_project_id}"`
+          );
+        }
+        if (target.merged_into_project_id) {
+          throw new PcmError(
+            'CONFLICT',
+            `Target project "${targetId}" was already merged into "${target.merged_into_project_id}"; merge into the active target instead`
+          );
+        }
+
+        const sourceTaskIds = this.db
+          .all<{ id: string }>('SELECT id FROM tasks WHERE namespace_id = ? AND project_id = ?', [this.namespace, sourceId])
+          .map((r) => r.id);
+
+        // Re-parent task-linked legacy rows that may still have project_id = NULL before updating tasks
+        let decisionsMoved = 0;
+        let routesMoved = 0;
+        if (sourceTaskIds.length > 0) {
+          const placeholders = sourceTaskIds.map(() => '?').join(', ');
+          decisionsMoved = this.db.run(
+            `UPDATE decisions SET project_id = ? WHERE namespace_id = ? AND (project_id = ? OR task_id IN (${placeholders})) AND (project_id IS NULL OR project_id != ?)`,
+            [targetId, this.namespace, sourceId, ...sourceTaskIds, targetId]
+          ).changes;
+          routesMoved = this.db.run(
+            `UPDATE runtime_routes SET project_id = ? WHERE namespace_id = ? AND (project_id = ? OR task_id IN (${placeholders})) AND (project_id IS NULL OR project_id != ?)`,
+            [targetId, this.namespace, sourceId, ...sourceTaskIds, targetId]
+          ).changes;
+        } else {
+          decisionsMoved = this.db.run(
+            'UPDATE decisions SET project_id = ? WHERE namespace_id = ? AND project_id = ?',
+            [targetId, this.namespace, sourceId]
+          ).changes;
+          routesMoved = this.db.run(
+            'UPDATE runtime_routes SET project_id = ? WHERE namespace_id = ? AND project_id = ?',
+            [targetId, this.namespace, sourceId]
+          ).changes;
+        }
+
+        const tasksMoved = this.db.run(
+          'UPDATE tasks SET project_id = ?, version = version + 1, updated_at = ? WHERE namespace_id = ? AND project_id = ?',
+          [targetId, now, this.namespace, sourceId]
+        ).changes;
+        const memoriesMoved = this.db.run(
+          'UPDATE memories SET project_id = ?, version = version + 1, updated_at = ? WHERE namespace_id = ? AND project_id = ?',
+          [targetId, now, this.namespace, sourceId]
+        ).changes;
+        const artifactsMoved = this.db.run(
+          'UPDATE artifacts SET project_id = ? WHERE namespace_id = ? AND project_id = ?',
+          [targetId, this.namespace, sourceId]
+        ).changes;
+        const capObsMoved = this.db.run(
+          'UPDATE capability_observations SET project_id = ? WHERE namespace_id = ? AND project_id = ?',
+          [targetId, this.namespace, sourceId]
+        ).changes;
+
+        // Archive source project with merge lineage (never hard-delete; historical receipts remain immutable)
+        const updatedSource: ProjectRecord = {
+          ...source,
+          status: 'archived',
+          merged_into_project_id: targetId,
+          provenance: this.applyUpdateProvenance(source.provenance, undefined),
+          version: source.version + 1,
+          updated_at: now,
+        };
+        const srcRes = this.db.run(
+          `UPDATE projects
+           SET status = 'archived', merged_into_project_id = ?, provenance_json = ?, version = ?, updated_at = ?
+           WHERE id = ? AND namespace_id = ? AND version = ?`,
+          [
+            targetId,
+            JSON.stringify(updatedSource.provenance),
+            updatedSource.version,
+            now,
+            sourceId,
+            this.namespace,
+            expectedSourceVersion,
+          ]
+        );
+        if (srcRes.changes !== 1) throw new PcmError('VERSION_CONFLICT', `Source project "${sourceId}" concurrent update conflict`);
+
+        const mergedObjectives = mergeObjectives
+          ? Array.from(new Set([...target.objectives, ...source.objectives])).slice(0, MAX_ARRAY_ITEMS)
+          : target.objectives;
+        const mergedConstraints = mergeConstraints
+          ? Array.from(new Set([...target.constraints, ...source.constraints])).slice(0, MAX_ARRAY_ITEMS)
+          : target.constraints;
+        const updatedTarget: ProjectRecord = {
+          ...target,
+          objectives: mergedObjectives,
+          constraints: mergedConstraints,
+          provenance: this.applyUpdateProvenance(target.provenance, undefined),
+          version: target.version + 1,
+          updated_at: now,
+        };
+        const tgtRes = this.db.run(
+          `UPDATE projects
+           SET objectives_json = ?, constraints_json = ?, provenance_json = ?, version = ?, updated_at = ?
+           WHERE id = ? AND namespace_id = ? AND version = ?`,
+          [
+            JSON.stringify(updatedTarget.objectives),
+            JSON.stringify(updatedTarget.constraints),
+            JSON.stringify(updatedTarget.provenance),
+            updatedTarget.version,
+            now,
+            targetId,
+            this.namespace,
+            expectedTargetVersion,
+          ]
+        );
+        if (tgtRes.changes !== 1) throw new PcmError('VERSION_CONFLICT', `Target project "${targetId}" concurrent update conflict`);
+
+        const movedCounts = {
+          tasks: tasksMoved,
+          memories: memoriesMoved,
+          decisions: decisionsMoved,
+          artifacts: artifactsMoved,
+          runtime_routes: routesMoved,
+          capability_observations: capObsMoved,
+        };
+        const changedFields = computeChangedFields(
+          target as unknown as Record<string, unknown>,
+          updatedTarget as unknown as Record<string, unknown>,
+          ['objectives', 'constraints']
+        );
+        const totalMoved = Object.values(movedCounts).reduce((sum, n) => sum + n, 0);
+
+        return {
+          entity: {
+            source_project: updatedSource,
+            target_project: updatedTarget,
+            moved_counts: movedCounts,
+          },
+          entityId: targetId,
+          projectId: targetId,
+          summary: `Merged project "${source.name}" (${sourceId}) into "${target.name}" (${targetId}); moved ${totalMoved} record(s)`,
+          stateVersions: {
+            [`project:${sourceId}`]: updatedSource.version,
+            [`project:${targetId}`]: updatedTarget.version,
+          },
+          metadata: {
+            source_project_id: sourceId,
+            target_project_id: targetId,
+            moved_counts: movedCounts,
+            historical_receipts_preserved: true,
+          },
+          changedFields: ['merged_into_project_id', 'status', ...changedFields],
+          changeSummary: `Merged ${sourceId} into ${targetId} (tasks=${tasksMoved}, memories=${memoriesMoved}, decisions=${decisionsMoved}, artifacts=${artifactsMoved}, routes=${routesMoved}, capabilities=${capObsMoved})`,
+        };
+      },
+    });
+  }
+
+  private computeNormalizedBatchOperations(
+    projectId: string,
+    rawInput: Record<string, unknown>
+  ): {
+    projectUpdate: Record<string, unknown> | null;
+    taskUpdates: Record<string, unknown>[];
+    memoryUpdates: Record<string, unknown>[];
+    planHash: string;
+  } {
+    const projectUpdate =
+      rawInput.project_update !== undefined && rawInput.project_update !== null
+        ? assertObject(rawInput.project_update, 'project_update')
+        : null;
+
+    let taskUpdates: Record<string, unknown>[] = [];
+    if (rawInput.task_updates !== undefined && rawInput.task_updates !== null) {
+      if (!Array.isArray(rawInput.task_updates) || rawInput.task_updates.length > MAX_ARRAY_ITEMS) {
+        throw new PcmError('INVALID_INPUT', `task_updates must be an array (<= ${MAX_ARRAY_ITEMS})`);
+      }
+      taskUpdates = rawInput.task_updates.map((item, idx) => assertObject(item, `task_updates[${idx}]`));
+    }
+
+    let memoryUpdates: Record<string, unknown>[] = [];
+    if (rawInput.memory_updates !== undefined && rawInput.memory_updates !== null) {
+      if (!Array.isArray(rawInput.memory_updates) || rawInput.memory_updates.length > MAX_ARRAY_ITEMS) {
+        throw new PcmError('INVALID_INPUT', `memory_updates must be an array (<= ${MAX_ARRAY_ITEMS})`);
+      }
+      memoryUpdates = rawInput.memory_updates.map((item, idx) => assertObject(item, `memory_updates[${idx}]`));
+    }
+
+    const planHash = crypto
+      .createHash('sha256')
+      .update(
+        canonicalizeJson({
+          namespace_id: this.namespace,
+          project_id: projectId,
+          project_update: projectUpdate,
+          task_updates: taskUpdates,
+          memory_updates: memoryUpdates,
+        }),
+        'utf8'
+      )
+      .digest('hex');
+
+    return { projectUpdate, taskUpdates, memoryUpdates, planHash };
+  }
+
+  private buildValidatedTaskUpdate(
+    current: TaskRecord,
+    input: Record<string, unknown>,
+    now: string,
+    restrictToProjectId: string
+  ): { updated: TaskRecord; changedFields: string[] } {
+    if (input.project_id !== undefined && input.project_id !== restrictToProjectId) {
+      throw new PcmError(
+        'INVALID_INPUT',
+        `task_updates cannot move task "${current.id}" out of project "${restrictToProjectId}". Use pcm_task_update or pcm_project_merge.`
+      );
+    }
+
+    const nextAcceptanceCriteria =
+      input.acceptance_criteria !== undefined
+        ? this.normalizeAcceptanceCriteria(input.acceptance_criteria)
+        : current.acceptance_criteria;
+
+    let nextBlockers = current.blockers;
+    if (input.blockers !== undefined) {
+      nextBlockers = this.normalizeBlockers(input.blockers);
+      const nextMap = new Map(nextBlockers.map((b) => [b.id, b]));
+      for (const b of current.blockers) {
+        if (!b.resolved && !nextMap.has(b.id)) {
+          throw new PcmError(
+            'INVALID_INPUT',
+            `Cannot silently discard unresolved blocker "${b.id}" on task "${current.id}". Resolve it explicitly (resolved=true).`,
+            { blocker_id: b.id, task_id: current.id, reason: 'UNRESOLVED_BLOCKER_DISCARDED' }
+          );
+        }
+      }
+    }
+
+    let nextOpenQuestions = current.open_questions;
+    if (input.open_questions !== undefined) {
+      nextOpenQuestions = this.normalizeOpenQuestions(input.open_questions);
+      const nextMap = new Map(nextOpenQuestions.map((q) => [q.id, q]));
+      for (const q of current.open_questions) {
+        if (!q.resolved && !nextMap.has(q.id)) {
+          throw new PcmError(
+            'INVALID_INPUT',
+            `Cannot silently discard unresolved open question "${q.id}" on task "${current.id}". Mark resolved=true.`,
+            { question_id: q.id, task_id: current.id, reason: 'UNRESOLVED_QUESTION_DISCARDED' }
+          );
+        }
+      }
+    }
+
+    let nextDependencyRefs = current.dependency_refs;
+    if (input.dependency_refs !== undefined) {
+      nextDependencyRefs = assertStringArray(input.dependency_refs, 'dependency_refs');
+      if (input.allow_dependency_removal !== true) {
+        const nextSet = new Set(nextDependencyRefs);
+        for (const dep of current.dependency_refs) {
+          if (!nextSet.has(dep)) {
+            throw new PcmError(
+              'INVALID_INPUT',
+              `Cannot silently discard dependency "${dep}" on task "${current.id}" without allow_dependency_removal=true`,
+              { dependency_ref: dep, task_id: current.id, reason: 'DEPENDENCY_DISCARDED' }
+            );
+          }
+        }
+      }
+    }
+
+    const nextStatus = input.status !== undefined ? assertEnum(input.status, TASK_STATUS_VALUES, 'status') : current.status;
+    const nextVerificationStatus =
+      input.verification_status !== undefined
+        ? assertEnum(input.verification_status, TASK_VERIFICATION_VALUES, 'verification_status')
+        : current.verification_status;
+    validateTaskStatusTransition(current.status, nextStatus, nextVerificationStatus, nextAcceptanceCriteria, nextBlockers);
+
+    const updated: TaskRecord = {
+      ...current,
+      title: input.title !== undefined ? assertNonEmptyString(input.title, 'title', MAX_SHORT_TEXT_LENGTH) : current.title,
+      initial_request_summary:
+        input.initial_request_summary !== undefined
+          ? assertOptionalString(input.initial_request_summary, 'initial_request_summary', MAX_TEXT_LENGTH)
+          : current.initial_request_summary,
+      confirmed_specification:
+        input.confirmed_specification !== undefined
+          ? this.validateConfirmedSpec(input.confirmed_specification)
+          : current.confirmed_specification,
+      constraints: input.constraints !== undefined ? assertStringArray(input.constraints, 'constraints') : current.constraints,
+      assumptions: input.assumptions !== undefined ? assertStringArray(input.assumptions, 'assumptions') : current.assumptions,
+      acceptance_criteria: nextAcceptanceCriteria,
+      status: nextStatus,
+      priority: input.priority !== undefined ? assertEnum(input.priority, TASK_PRIORITY_VALUES, 'priority') : current.priority,
+      current_stage:
+        input.current_stage !== undefined
+          ? assertOptionalString(input.current_stage, 'current_stage', MAX_SHORT_TEXT_LENGTH)
+          : current.current_stage,
+      assignments: input.assignments !== undefined ? this.normalizeAssignments(input.assignments) : current.assignments,
+      dependency_refs: nextDependencyRefs,
+      open_questions: nextOpenQuestions,
+      blockers: nextBlockers,
+      verification_status: nextVerificationStatus,
+      provenance: this.applyUpdateProvenance(current.provenance, input.provenance),
+      version: current.version + 1,
+      updated_at: now,
+    };
+
+    const changedFields = computeChangedFields(
+      current as unknown as Record<string, unknown>,
+      updated as unknown as Record<string, unknown>,
+      [
+        'title',
+        'initial_request_summary',
+        'confirmed_specification',
+        'constraints',
+        'assumptions',
+        'acceptance_criteria',
+        'status',
+        'priority',
+        'current_stage',
+        'assignments',
+        'dependency_refs',
+        'open_questions',
+        'blockers',
+        'verification_status',
+      ]
+    );
+    return { updated, changedFields };
+  }
+
+  public projectBatchUpdate(rawInput: Record<string, unknown>): Record<string, unknown> {
+    const input = assertObject(rawInput, 'project_batch_update');
+    assertNoCallerNamespaceSpoofing(input, this.namespace);
+    assertNoSecrets(input, 'project_batch_update');
+
+    const mode = assertEnum(input.mode, ['plan', 'apply'] as const, 'mode');
+    const projectId = assertNonEmptyString(input.project_id, 'project_id', MAX_SHORT_TEXT_LENGTH);
+
+    // Lazy cleanup of expired plan tokens (zero background timers for Railway serverless sleep)
+    const now = this.nowIso();
+    this.db.run('DELETE FROM batch_update_plans WHERE expires_at < ?', [now]);
+
+    if (mode === 'plan') {
+      const { projectUpdate, taskUpdates, memoryUpdates, planHash } = this.computeNormalizedBatchOperations(
+        projectId,
+        input
+      );
+      if (!projectUpdate && taskUpdates.length === 0 && memoryUpdates.length === 0) {
+        throw new PcmError('INVALID_INPUT', 'project_batch_update plan requires project_update, task_updates, or memory_updates');
+      }
+
+      let planTtlSeconds = 900;
+      if (input.plan_ttl_seconds !== undefined && input.plan_ttl_seconds !== null) {
+        if (
+          typeof input.plan_ttl_seconds !== 'number' ||
+          !Number.isInteger(input.plan_ttl_seconds) ||
+          input.plan_ttl_seconds < 60 ||
+          input.plan_ttl_seconds > 3600
+        ) {
+          throw new PcmError('INVALID_INPUT', 'plan_ttl_seconds must be an integer between 60 and 3600');
+        }
+        planTtlSeconds = input.plan_ttl_seconds;
+      }
+
+      this.assertEntityInNamespace('projects', projectId, 'Project');
+      const projectRow = this.db.get('SELECT * FROM projects WHERE id = ? AND namespace_id = ?', [projectId, this.namespace]);
+      if (!projectRow) throw new PcmError('NOT_FOUND', `Project "${projectId}" was not found`);
+      const currentProject = mapProjectRow(projectRow);
+
+      const seenTaskIds = new Set<string>();
+      const seenMemoryIds = new Set<string>();
+      const projectTaskIds = new Set(
+        this.db
+          .all<{ id: string }>('SELECT id FROM tasks WHERE namespace_id = ? AND project_id = ?', [this.namespace, projectId])
+          .map((r) => r.id)
+      );
+
+      const expectedVersions: Record<string, number> = {};
+      const conflicts: Array<{ kind: string; id: string; expected_version: number; actual_version: number; message: string }> = [];
+      const diff: Array<{
+        kind: 'project' | 'task' | 'memory';
+        id: string;
+        from_version: number;
+        to_version: number;
+        changed_fields: string[];
+        changes: Record<string, { before: unknown; after: unknown }>;
+      }> = [];
+
+      if (projectUpdate) {
+        const expectedVersion = assertExpectedVersion(projectUpdate.expected_version, 'project_update.expected_version');
+        expectedVersions[`project:${projectId}`] = expectedVersion;
+        if (currentProject.version !== expectedVersion) {
+          conflicts.push({
+            kind: 'project',
+            id: projectId,
+            expected_version: expectedVersion,
+            actual_version: currentProject.version,
+            message: `Project "${projectId}" version conflict: expected=${expectedVersion}, actual=${currentProject.version}`,
+          });
+        }
+        const candidate: ProjectRecord = {
+          ...currentProject,
+          name: projectUpdate.name !== undefined ? assertNonEmptyString(projectUpdate.name, 'project_update.name', MAX_SHORT_TEXT_LENGTH) : currentProject.name,
+          description:
+            projectUpdate.description !== undefined
+              ? assertOptionalString(projectUpdate.description, 'project_update.description', MAX_TEXT_LENGTH)
+              : currentProject.description,
+          objectives:
+            projectUpdate.objectives !== undefined
+              ? assertStringArray(projectUpdate.objectives, 'project_update.objectives')
+              : currentProject.objectives,
+          constraints:
+            projectUpdate.constraints !== undefined
+              ? assertStringArray(projectUpdate.constraints, 'project_update.constraints')
+              : currentProject.constraints,
+          status:
+            projectUpdate.status !== undefined
+              ? assertEnum(projectUpdate.status, PROJECT_STATUS_VALUES, 'project_update.status')
+              : currentProject.status,
+          version: currentProject.version + 1,
+          updated_at: now,
+        };
+        const changedFields = computeChangedFields(
+          currentProject as unknown as Record<string, unknown>,
+          candidate as unknown as Record<string, unknown>,
+          ['name', 'description', 'objectives', 'constraints', 'status']
+        );
+        const changes: Record<string, { before: unknown; after: unknown }> = {};
+        for (const f of changedFields) {
+          changes[f] = {
+            before: (currentProject as unknown as Record<string, unknown>)[f],
+            after: (candidate as unknown as Record<string, unknown>)[f],
+          };
+        }
+        diff.push({
+          kind: 'project',
+          id: projectId,
+          from_version: currentProject.version,
+          to_version: candidate.version,
+          changed_fields: changedFields,
+          changes,
+        });
+      }
+
+      for (let i = 0; i < taskUpdates.length; i++) {
+        const tu = taskUpdates[i];
+        const tid = assertNonEmptyString(tu.id, `task_updates[${i}].id`, MAX_SHORT_TEXT_LENGTH);
+        if (seenTaskIds.has(tid)) {
+          throw new PcmError('INVALID_INPUT', `Duplicate task ID "${tid}" in task_updates`);
+        }
+        seenTaskIds.add(tid);
+        const expectedVersion = assertExpectedVersion(tu.expected_version, `task_updates[${i}].expected_version`);
+        expectedVersions[`task:${tid}`] = expectedVersion;
+
+        this.assertEntityInNamespace('tasks', tid, 'Task');
+        if (!projectTaskIds.has(tid)) {
+          throw new PcmError('INVALID_INPUT', `Task "${tid}" does not belong to project "${projectId}"`);
+        }
+        const taskRow = this.db.get('SELECT * FROM tasks WHERE id = ? AND namespace_id = ?', [tid, this.namespace]);
+        if (!taskRow) throw new PcmError('NOT_FOUND', `Task "${tid}" was not found`);
+        const currentTask = mapTaskRow(taskRow);
+        if (currentTask.version !== expectedVersion) {
+          conflicts.push({
+            kind: 'task',
+            id: tid,
+            expected_version: expectedVersion,
+            actual_version: currentTask.version,
+            message: `Task "${tid}" version conflict: expected=${expectedVersion}, actual=${currentTask.version}`,
+          });
+        }
+        const { updated, changedFields } = this.buildValidatedTaskUpdate(currentTask, tu, now, projectId);
+        const changes: Record<string, { before: unknown; after: unknown }> = {};
+        for (const f of changedFields) {
+          changes[f] = {
+            before: (currentTask as unknown as Record<string, unknown>)[f],
+            after: (updated as unknown as Record<string, unknown>)[f],
+          };
+        }
+        diff.push({
+          kind: 'task',
+          id: tid,
+          from_version: currentTask.version,
+          to_version: updated.version,
+          changed_fields: changedFields,
+          changes,
+        });
+      }
+
+      for (let i = 0; i < memoryUpdates.length; i++) {
+        const mu = memoryUpdates[i];
+        const mid = assertNonEmptyString(mu.id, `memory_updates[${i}].id`, MAX_SHORT_TEXT_LENGTH);
+        if (seenMemoryIds.has(mid)) {
+          throw new PcmError('INVALID_INPUT', `Duplicate memory ID "${mid}" in memory_updates`);
+        }
+        seenMemoryIds.add(mid);
+        const expectedVersion = assertExpectedVersion(mu.expected_version, `memory_updates[${i}].expected_version`);
+        expectedVersions[`memory:${mid}`] = expectedVersion;
+
+        this.assertEntityInNamespace('memories', mid, 'Memory');
+        const memRow = this.db.get('SELECT * FROM memories WHERE id = ? AND namespace_id = ?', [mid, this.namespace]);
+        if (!memRow) throw new PcmError('NOT_FOUND', `Memory "${mid}" was not found`);
+        const currentMem = mapMemoryRow(memRow);
+        const belongsToProject =
+          currentMem.project_id === projectId || (currentMem.task_id !== null && projectTaskIds.has(currentMem.task_id));
+        if (!belongsToProject) {
+          throw new PcmError('INVALID_INPUT', `Memory "${mid}" is not scoped to project "${projectId}" or its tasks`);
+        }
+        if (currentMem.version !== expectedVersion) {
+          conflicts.push({
+            kind: 'memory',
+            id: mid,
+            expected_version: expectedVersion,
+            actual_version: currentMem.version,
+            message: `Memory "${mid}" version conflict: expected=${expectedVersion}, actual=${currentMem.version}`,
+          });
+        }
+        const candidateMem: MemoryRecord = {
+          ...currentMem,
+          content: mu.content !== undefined ? assertNonEmptyString(mu.content, `memory_updates[${i}].content`, MAX_TEXT_LENGTH) : currentMem.content,
+          type: mu.type !== undefined ? assertEnum(mu.type, MEMORY_TYPES, `memory_updates[${i}].type`) : currentMem.type,
+          tags: mu.tags !== undefined ? assertStringArray(mu.tags, `memory_updates[${i}].tags`, 50, 128) : currentMem.tags,
+          confidence: mu.confidence !== undefined ? assertUnitInterval(mu.confidence, `memory_updates[${i}].confidence`) : currentMem.confidence,
+          status: mu.status !== undefined ? assertEnum(mu.status, MEMORY_STATUS_VALUES, `memory_updates[${i}].status`) : currentMem.status,
+          privacy_classification:
+            mu.privacy_classification !== undefined
+              ? assertEnum(mu.privacy_classification, PRIVACY_CLASSIFICATIONS, `memory_updates[${i}].privacy_classification`)
+              : currentMem.privacy_classification,
+          expires_at: mu.expires_at !== undefined ? assertOptionalString(mu.expires_at, `memory_updates[${i}].expires_at`, 64) : currentMem.expires_at,
+          source_type: mu.source_type !== undefined ? assertOptionalString(mu.source_type, `memory_updates[${i}].source_type`, MAX_SHORT_TEXT_LENGTH) : currentMem.source_type,
+          source_ref: mu.source_ref !== undefined ? assertOptionalString(mu.source_ref, `memory_updates[${i}].source_ref`, MAX_SHORT_TEXT_LENGTH) : currentMem.source_ref,
+          version: currentMem.version + 1,
+          updated_at: now,
+        };
+        const changedFields = computeChangedFields(
+          currentMem as unknown as Record<string, unknown>,
+          candidateMem as unknown as Record<string, unknown>,
+          ['content', 'type', 'tags', 'confidence', 'status', 'privacy_classification', 'expires_at', 'source_type', 'source_ref']
+        );
+        const changes: Record<string, { before: unknown; after: unknown }> = {};
+        for (const f of changedFields) {
+          changes[f] = {
+            before: (currentMem as unknown as Record<string, unknown>)[f],
+            after: (candidateMem as unknown as Record<string, unknown>)[f],
+          };
+        }
+        diff.push({
+          kind: 'memory',
+          id: mid,
+          from_version: currentMem.version,
+          to_version: candidateMem.version,
+          changed_fields: changedFields,
+          changes,
+        });
+      }
+
+      let approvalToken: string | null = null;
+      let expiresAt: string | null = null;
+      if (conflicts.length === 0) {
+        approvalToken = `pcm_plan_${crypto.randomBytes(24).toString('base64url')}`;
+        expiresAt = new Date(Date.now() + planTtlSeconds * 1000).toISOString();
+        const tokenHash = crypto.createHash('sha256').update(approvalToken, 'utf8').digest('hex');
+        this.db.run(
+          `INSERT INTO batch_update_plans (
+            token_hash, namespace_id, project_id, plan_hash, expected_versions_json,
+            operations_json, expires_at, consumed_at, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
+          [
+            tokenHash,
+            this.namespace,
+            projectId,
+            planHash,
+            JSON.stringify(expectedVersions),
+            JSON.stringify({ project_update: projectUpdate, task_updates: taskUpdates, memory_updates: memoryUpdates }),
+            expiresAt,
+            now,
+          ]
+        );
+      }
+
+      return {
+        mode: 'plan',
+        can_apply: conflicts.length === 0,
+        project_id: projectId,
+        plan_hash: planHash,
+        approval_token: approvalToken,
+        expires_at: expiresAt,
+        expected_versions: expectedVersions,
+        diff,
+        conflicts,
+      };
+    }
+
+    // mode === 'apply'
+    const rawToken = assertOptionalString(input.approval_token, 'approval_token', 256);
+    if (!rawToken || rawToken.trim().length === 0) {
+      throw new PcmError(
+        'CONFIRMATION_REQUIRED',
+        'project_batch_update mode="apply" requires a valid approval_token returned by mode="plan".'
+      );
+    }
+    const tokenHash = crypto.createHash('sha256').update(rawToken.trim(), 'utf8').digest('hex');
+
+    const res = this.executeWriteWithReceipt({
+      operation: 'project_batch_update',
+      eventType: 'project.batch_updated',
+      rawInput: input,
+      mutate: (applyNow) => {
+        const planRow = this.db.get<{
+          token_hash: string;
+          namespace_id: string;
+          project_id: string;
+          plan_hash: string;
+          expected_versions_json: string;
+          operations_json: string;
+          expires_at: string;
+          consumed_at: string | null;
+        }>(
+          'SELECT * FROM batch_update_plans WHERE token_hash = ? AND namespace_id = ? AND project_id = ?',
+          [tokenHash, this.namespace, projectId]
+        );
+        if (!planRow) {
+          throw new PcmError('INVALID_INPUT', 'Invalid approval_token for this project and workspace');
+        }
+        if (planRow.consumed_at !== null) {
+          throw new PcmError('CONFLICT', 'approval_token has already been consumed');
+        }
+        if (planRow.expires_at <= applyNow) {
+          throw new PcmError('INVALID_INPUT', 'approval_token has expired; run mode="plan" again');
+        }
+
+        const callerSuppliedOps =
+          input.project_update !== undefined || input.task_updates !== undefined || input.memory_updates !== undefined;
+        let ops: {
+          project_update: Record<string, unknown> | null;
+          task_updates: Record<string, unknown>[];
+          memory_updates: Record<string, unknown>[];
+        };
+        if (callerSuppliedOps) {
+          const computed = this.computeNormalizedBatchOperations(projectId, input);
+          if (computed.planHash !== planRow.plan_hash) {
+            throw new PcmError(
+              'CONFLICT',
+              'Submitted batch operations do not match the approved plan_hash; re-run mode="plan" to approve revised changes.'
+            );
+          }
+          ops = {
+            project_update: computed.projectUpdate,
+            task_updates: computed.taskUpdates,
+            memory_updates: computed.memoryUpdates,
+          };
+        } else {
+          ops = JSON.parse(planRow.operations_json) as typeof ops;
+        }
+
+        this.assertEntityInNamespace('projects', projectId, 'Project');
+        const projectTaskIds = new Set(
+          this.db
+            .all<{ id: string }>('SELECT id FROM tasks WHERE namespace_id = ? AND project_id = ?', [this.namespace, projectId])
+            .map((r) => r.id)
+        );
+
+        const updatedEntities: Array<{
+          kind: 'project' | 'task' | 'memory';
+          id: string;
+          from_version: number;
+          to_version: number;
+          changed_fields: string[];
+        }> = [];
+        const stateVersions: Record<string, number> = {};
+        const allChangedFields = new Set<string>();
+
+        if (ops.project_update) {
+          const pu = ops.project_update;
+          const expectedVersion = assertExpectedVersion(pu.expected_version, 'project_update.expected_version');
+          const row = this.db.get('SELECT * FROM projects WHERE id = ? AND namespace_id = ?', [projectId, this.namespace]);
+          if (!row) throw new PcmError('NOT_FOUND', `Project "${projectId}" was not found`);
+          const current = mapProjectRow(row);
+          if (current.version !== expectedVersion) {
+            throw new PcmError(
+              'VERSION_CONFLICT',
+              `Project "${projectId}" drifted since plan: expected=${expectedVersion}, actual=${current.version}`
+            );
+          }
+          const updated: ProjectRecord = {
+            ...current,
+            name: pu.name !== undefined ? assertNonEmptyString(pu.name, 'project_update.name', MAX_SHORT_TEXT_LENGTH) : current.name,
+            description: pu.description !== undefined ? assertOptionalString(pu.description, 'project_update.description', MAX_TEXT_LENGTH) : current.description,
+            objectives: pu.objectives !== undefined ? assertStringArray(pu.objectives, 'project_update.objectives') : current.objectives,
+            constraints: pu.constraints !== undefined ? assertStringArray(pu.constraints, 'project_update.constraints') : current.constraints,
+            status: pu.status !== undefined ? assertEnum(pu.status, PROJECT_STATUS_VALUES, 'project_update.status') : current.status,
+            provenance: this.applyUpdateProvenance(current.provenance, pu.provenance),
+            version: current.version + 1,
+            updated_at: applyNow,
+          };
+          const changedFields = computeChangedFields(
+            current as unknown as Record<string, unknown>,
+            updated as unknown as Record<string, unknown>,
+            ['name', 'description', 'objectives', 'constraints', 'status']
+          );
+          const ur = this.db.run(
+            `UPDATE projects
+             SET name = ?, description = ?, objectives_json = ?, constraints_json = ?,
+                 status = ?, provenance_json = ?, version = ?, updated_at = ?
+             WHERE id = ? AND namespace_id = ? AND version = ?`,
+            [
+              updated.name,
+              updated.description,
+              JSON.stringify(updated.objectives),
+              JSON.stringify(updated.constraints),
+              updated.status,
+              JSON.stringify(updated.provenance),
+              updated.version,
+              updated.updated_at,
+              projectId,
+              this.namespace,
+              expectedVersion,
+            ]
+          );
+          if (ur.changes !== 1) throw new PcmError('VERSION_CONFLICT', `Project "${projectId}" concurrent update conflict`);
+          updatedEntities.push({ kind: 'project', id: projectId, from_version: current.version, to_version: updated.version, changed_fields: changedFields });
+          stateVersions[`project:${projectId}`] = updated.version;
+          for (const f of changedFields) allChangedFields.add(`project.${f}`);
+        }
+
+        for (const tu of ops.task_updates) {
+          const tid = assertNonEmptyString(tu.id, 'task_updates[].id', MAX_SHORT_TEXT_LENGTH);
+          const expectedVersion = assertExpectedVersion(tu.expected_version, 'task_updates[].expected_version');
+          this.assertEntityInNamespace('tasks', tid, 'Task');
+          if (!projectTaskIds.has(tid)) {
+            throw new PcmError('INVALID_INPUT', `Task "${tid}" no longer belongs to project "${projectId}"`);
+          }
+          const row = this.db.get('SELECT * FROM tasks WHERE id = ? AND namespace_id = ?', [tid, this.namespace]);
+          if (!row) throw new PcmError('NOT_FOUND', `Task "${tid}" was not found`);
+          const current = mapTaskRow(row);
+          if (current.version !== expectedVersion) {
+            throw new PcmError(
+              'VERSION_CONFLICT',
+              `Task "${tid}" drifted since plan: expected=${expectedVersion}, actual=${current.version}`
+            );
+          }
+          const { updated, changedFields } = this.buildValidatedTaskUpdate(current, tu, applyNow, projectId);
+          const ur = this.db.run(
+            `UPDATE tasks
+             SET title = ?, initial_request_summary = ?, confirmed_specification_json = ?,
+                 constraints_json = ?, assumptions_json = ?, acceptance_criteria_json = ?, status = ?,
+                 priority = ?, current_stage = ?, assignments_json = ?, dependency_refs_json = ?,
+                 open_questions_json = ?, blockers_json = ?, verification_status = ?, provenance_json = ?,
+                 version = ?, updated_at = ?
+             WHERE id = ? AND namespace_id = ? AND version = ?`,
+            [
+              updated.title,
+              updated.initial_request_summary,
+              JSON.stringify(updated.confirmed_specification),
+              JSON.stringify(updated.constraints),
+              JSON.stringify(updated.assumptions),
+              JSON.stringify(updated.acceptance_criteria),
+              updated.status,
+              updated.priority,
+              updated.current_stage,
+              JSON.stringify(updated.assignments),
+              JSON.stringify(updated.dependency_refs),
+              JSON.stringify(updated.open_questions),
+              JSON.stringify(updated.blockers),
+              updated.verification_status,
+              JSON.stringify(updated.provenance),
+              updated.version,
+              updated.updated_at,
+              tid,
+              this.namespace,
+              expectedVersion,
+            ]
+          );
+          if (ur.changes !== 1) throw new PcmError('VERSION_CONFLICT', `Task "${tid}" concurrent update conflict`);
+          updatedEntities.push({ kind: 'task', id: tid, from_version: current.version, to_version: updated.version, changed_fields: changedFields });
+          stateVersions[`task:${tid}`] = updated.version;
+          for (const f of changedFields) allChangedFields.add(`task.${f}`);
+        }
+
+        for (const mu of ops.memory_updates) {
+          const mid = assertNonEmptyString(mu.id, 'memory_updates[].id', MAX_SHORT_TEXT_LENGTH);
+          const expectedVersion = assertExpectedVersion(mu.expected_version, 'memory_updates[].expected_version');
+          this.assertEntityInNamespace('memories', mid, 'Memory');
+          const row = this.db.get('SELECT * FROM memories WHERE id = ? AND namespace_id = ?', [mid, this.namespace]);
+          if (!row) throw new PcmError('NOT_FOUND', `Memory "${mid}" was not found`);
+          const current = mapMemoryRow(row);
+          const belongsToProject =
+            current.project_id === projectId || (current.task_id !== null && projectTaskIds.has(current.task_id));
+          if (!belongsToProject) {
+            throw new PcmError('INVALID_INPUT', `Memory "${mid}" is no longer scoped to project "${projectId}"`);
+          }
+          if (current.version !== expectedVersion) {
+            throw new PcmError(
+              'VERSION_CONFLICT',
+              `Memory "${mid}" drifted since plan: expected=${expectedVersion}, actual=${current.version}`
+            );
+          }
+          const updated: MemoryRecord = {
+            ...current,
+            content: mu.content !== undefined ? assertNonEmptyString(mu.content, 'memory_updates[].content', MAX_TEXT_LENGTH) : current.content,
+            type: mu.type !== undefined ? assertEnum(mu.type, MEMORY_TYPES, 'memory_updates[].type') : current.type,
+            tags: mu.tags !== undefined ? assertStringArray(mu.tags, 'memory_updates[].tags', 50, 128) : current.tags,
+            confidence: mu.confidence !== undefined ? assertUnitInterval(mu.confidence, 'memory_updates[].confidence') : current.confidence,
+            status: mu.status !== undefined ? assertEnum(mu.status, MEMORY_STATUS_VALUES, 'memory_updates[].status') : current.status,
+            privacy_classification:
+              mu.privacy_classification !== undefined
+                ? assertEnum(mu.privacy_classification, PRIVACY_CLASSIFICATIONS, 'memory_updates[].privacy_classification')
+                : current.privacy_classification,
+            expires_at: mu.expires_at !== undefined ? assertOptionalString(mu.expires_at, 'memory_updates[].expires_at', 64) : current.expires_at,
+            source_type: mu.source_type !== undefined ? assertOptionalString(mu.source_type, 'memory_updates[].source_type', MAX_SHORT_TEXT_LENGTH) : current.source_type,
+            source_ref: mu.source_ref !== undefined ? assertOptionalString(mu.source_ref, 'memory_updates[].source_ref', MAX_SHORT_TEXT_LENGTH) : current.source_ref,
+            provenance: this.applyUpdateProvenance(current.provenance, mu.provenance),
+            version: current.version + 1,
+            updated_at: applyNow,
+          };
+          const changedFields = computeChangedFields(
+            current as unknown as Record<string, unknown>,
+            updated as unknown as Record<string, unknown>,
+            ['content', 'type', 'tags', 'confidence', 'status', 'privacy_classification', 'expires_at', 'source_type', 'source_ref']
+          );
+          const ur = this.db.run(
+            `UPDATE memories
+             SET content = ?, type = ?, tags_json = ?, confidence = ?, status = ?,
+                 privacy_classification = ?, expires_at = ?, source_type = ?, source_ref = ?,
+                 provenance_json = ?, version = ?, updated_at = ?
+             WHERE id = ? AND namespace_id = ? AND version = ?`,
+            [
+              updated.content,
+              updated.type,
+              JSON.stringify(updated.tags),
+              updated.confidence,
+              updated.status,
+              updated.privacy_classification,
+              updated.expires_at,
+              updated.source_type,
+              updated.source_ref,
+              JSON.stringify(updated.provenance),
+              updated.version,
+              updated.updated_at,
+              mid,
+              this.namespace,
+              expectedVersion,
+            ]
+          );
+          if (ur.changes !== 1) throw new PcmError('VERSION_CONFLICT', `Memory "${mid}" concurrent update conflict`);
+          this.upsertMemorySearchIndex(updated);
+          updatedEntities.push({ kind: 'memory', id: mid, from_version: current.version, to_version: updated.version, changed_fields: changedFields });
+          stateVersions[`memory:${mid}`] = updated.version;
+          for (const f of changedFields) allChangedFields.add(`memory.${f}`);
+        }
+
+        const consumed = this.db.run(
+          'UPDATE batch_update_plans SET consumed_at = ? WHERE token_hash = ? AND consumed_at IS NULL',
+          [applyNow, tokenHash]
+        ).changes;
+        if (consumed !== 1) {
+          throw new PcmError('CONFLICT', 'approval_token was already consumed concurrently');
+        }
+
+        return {
+          entity: {
+            mode: 'apply',
+            applied: true,
+            project_id: projectId,
+            plan_hash: planRow.plan_hash,
+            updated_entities: updatedEntities,
+          },
+          entityId: projectId,
+          projectId,
+          summary: `Applied batch update to project ${projectId}: ${updatedEntities.length} entity(ies) updated`,
+          stateVersions,
+          metadata: {
+            plan_hash: planRow.plan_hash,
+            updated_entities: updatedEntities,
+          },
+          changedFields: Array.from(allChangedFields),
+          changeSummary: `Atomic batch update across ${updatedEntities.length} entity(ies)`,
+        };
+      },
+    });
+
+    return {
+      ...(res.entity as Record<string, unknown>),
+      receipt: res.receipt,
+      idempotent_replay: res.idempotent_replay,
+    };
   }
 
   // ==========================================================================
@@ -1211,7 +2320,7 @@ export class PcmService {
     const blockers = this.normalizeBlockers(input.blockers);
     const verificationStatus =
       input.verification_status !== undefined ? assertEnum(input.verification_status, TASK_VERIFICATION_VALUES, 'verification_status') : 'not_started';
-    const provenance = this.validateProvenance(input.provenance);
+    const provenance = this.applyCreateProvenance(input.provenance);
 
     if (status === 'completed') {
       validateTaskStatusTransition('active', 'completed', verificationStatus, acceptanceCriteria, blockers);
@@ -1222,14 +2331,56 @@ export class PcmService {
       eventType: 'task.created',
       rawInput: input,
       mutate: (now) => {
-        if (projectId) this.assertEntityInNamespace('projects', projectId, 'Project');
+        let resolvedProjectId = projectId;
+        let autoCreatedProject: ProjectRecord | null = null;
+        if (resolvedProjectId) {
+          this.assertEntityInNamespace('projects', resolvedProjectId, 'Project');
+        } else {
+          const autoProjId = this.newId('proj');
+          const autoProjProv: ProvenanceInfo = {
+            source: 'auto_created_for_task',
+            created_by: this.actorIdentity.display,
+            last_updated_by: this.actorIdentity.display,
+          };
+          autoCreatedProject = {
+            id: autoProjId,
+            namespace_id: this.namespace,
+            name: title,
+            description: `Auto-created project line for task "${title.slice(0, 120)}"`,
+            objectives: [],
+            constraints: [],
+            status: 'active',
+            merged_into_project_id: null,
+            version: 1,
+            provenance: autoProjProv,
+            created_at: now,
+            updated_at: now,
+          };
+          this.db.run(
+            `INSERT INTO projects (
+              id, namespace_id, name, description, objectives_json, constraints_json,
+              status, merged_into_project_id, version, provenance_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, '[]', '[]', 'active', NULL, 1, ?, ?, ?)`,
+            [
+              autoCreatedProject.id,
+              autoCreatedProject.namespace_id,
+              autoCreatedProject.name,
+              autoCreatedProject.description,
+              JSON.stringify(autoCreatedProject.provenance),
+              autoCreatedProject.created_at,
+              autoCreatedProject.updated_at,
+            ]
+          );
+          resolvedProjectId = autoProjId;
+        }
+
         const id = input.id !== undefined ? assertNonEmptyString(input.id, 'id', MAX_SHORT_TEXT_LENGTH) : this.newId('task');
         this.assertIdAvailable('tasks', id);
 
         const record: TaskRecord = {
           id,
           namespace_id: this.namespace,
-          project_id: projectId,
+          project_id: resolvedProjectId,
           title,
           initial_request_summary: initialRequestSummary,
           confirmed_specification: confirmedSpecification,
@@ -1276,7 +2427,7 @@ export class PcmService {
             JSON.stringify(record.blockers),
             record.verification_status,
             record.version,
-            record.provenance ? JSON.stringify(record.provenance) : null,
+            JSON.stringify(record.provenance),
             record.created_at,
             record.updated_at,
           ]
@@ -1286,8 +2437,22 @@ export class PcmService {
           entityId: record.id,
           taskId: record.id,
           projectId: record.project_id,
-          summary: `Created task "${record.title}" (${record.id}) v1 [status=${record.status}]`,
-          stateVersions: { [`task:${record.id}`]: record.version },
+          summary: `Created task "${record.title}" (${record.id}) v1 [status=${record.status}]${autoCreatedProject ? ` (auto-created project ${autoCreatedProject.id})` : ''}`,
+          stateVersions: {
+            [`task:${record.id}`]: record.version,
+            ...(autoCreatedProject ? { [`project:${autoCreatedProject.id}`]: 1 } : {}),
+          },
+          metadata: {
+            auto_created_project: Boolean(autoCreatedProject),
+            project_id: record.project_id,
+          },
+          changedFields: ['title', 'confirmed_specification', 'status', 'priority', 'project_id', ...(constraints.length > 0 ? ['constraints'] : []), ...(assumptions.length > 0 ? ['assumptions'] : [])],
+          changeSummary: `Created task "${record.title}" [status=${record.status}]${autoCreatedProject ? ` with auto-created project ${autoCreatedProject.id}` : ''}`,
+          extraResult: {
+            auto_created_project: Boolean(autoCreatedProject),
+            project_id: record.project_id,
+            ...(autoCreatedProject ? { auto_created_project_record: autoCreatedProject } : {}),
+          },
         };
       },
     });
@@ -1444,10 +2609,31 @@ export class PcmService {
           open_questions: nextOpenQuestions,
           blockers: nextBlockers,
           verification_status: nextVerificationStatus,
-          provenance: input.provenance !== undefined ? this.validateProvenance(input.provenance) : current.provenance,
+          provenance: this.applyUpdateProvenance(current.provenance, input.provenance),
           version: current.version + 1,
           updated_at: now,
         };
+        const changedFields = computeChangedFields(
+          current as unknown as Record<string, unknown>,
+          updated as unknown as Record<string, unknown>,
+          [
+            'project_id',
+            'title',
+            'initial_request_summary',
+            'confirmed_specification',
+            'constraints',
+            'assumptions',
+            'acceptance_criteria',
+            'status',
+            'priority',
+            'current_stage',
+            'assignments',
+            'dependency_refs',
+            'open_questions',
+            'blockers',
+            'verification_status',
+          ]
+        );
 
         const res = this.db.run(
           `UPDATE tasks
@@ -1473,7 +2659,7 @@ export class PcmService {
             JSON.stringify(updated.open_questions),
             JSON.stringify(updated.blockers),
             updated.verification_status,
-            updated.provenance ? JSON.stringify(updated.provenance) : null,
+            JSON.stringify(updated.provenance),
             updated.version,
             updated.updated_at,
             id,
@@ -1490,6 +2676,11 @@ export class PcmService {
           projectId: updated.project_id,
           summary: `Updated task "${updated.title}" (${updated.id}) v${current.version}->v${updated.version} [${current.status}->${updated.status}]`,
           stateVersions: { [`task:${updated.id}`]: updated.version },
+          changedFields,
+          changeSummary:
+            changedFields.length > 0
+              ? `Updated task fields: ${changedFields.join(', ')}${current.status !== updated.status ? ` (status ${current.status}->${updated.status})` : ''}`
+              : 'No task field changes (version bumped)',
         };
       },
     });
@@ -1504,6 +2695,7 @@ export class PcmService {
     assertNoCallerNamespaceSpoofing(input, this.namespace);
     assertNoSecrets(input, 'decision_append');
     const taskId = assertNonEmptyString(input.task_id, 'task_id', MAX_SHORT_TEXT_LENGTH);
+    const requestedProjectId = assertOptionalString(input.project_id, 'project_id', MAX_SHORT_TEXT_LENGTH);
     const stateVersionObserved = assertExpectedVersion(input.state_version_observed, 'state_version_observed');
     if (stateVersionObserved < 1) throw new PcmError('INVALID_INPUT', 'state_version_observed must be >= 1');
     const objective = assertNonEmptyString(input.objective, 'objective', MAX_TEXT_LENGTH);
@@ -1541,7 +2733,16 @@ export class PcmService {
       rawInput: input,
       mutate: (now) => {
         this.assertEntityInNamespace('tasks', taskId, 'Task');
+        if (requestedProjectId) this.assertEntityInNamespace('projects', requestedProjectId, 'Project');
         const taskRow = this.db.get<{ project_id: string | null }>('SELECT project_id FROM tasks WHERE id = ? AND namespace_id = ?', [taskId, this.namespace]);
+        const taskProjectId = taskRow?.project_id ?? null;
+        if (requestedProjectId && taskProjectId && taskProjectId !== requestedProjectId) {
+          throw new PcmError(
+            'INVALID_INPUT',
+            `Decision project_id "${requestedProjectId}" conflicts with task "${taskId}" project_id "${taskProjectId}"`
+          );
+        }
+        const resolvedProjectId = requestedProjectId ?? taskProjectId;
         const id = input.id !== undefined ? assertNonEmptyString(input.id, 'id', MAX_SHORT_TEXT_LENGTH) : this.newId('dec');
         this.assertIdAvailable('decisions', id);
 
@@ -1549,6 +2750,7 @@ export class PcmService {
           id,
           namespace_id: this.namespace,
           task_id: taskId,
+          project_id: resolvedProjectId,
           state_version_observed: stateVersionObserved,
           objective,
           options,
@@ -1562,14 +2764,15 @@ export class PcmService {
         };
         this.db.run(
           `INSERT INTO decisions (
-            id, namespace_id, task_id, state_version_observed, objective, options_json,
+            id, namespace_id, task_id, project_id, state_version_observed, objective, options_json,
             chosen_option, selection_basis, assessment_confidence, escalation,
             evidence_refs_json, provenance_json, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             record.id,
             record.namespace_id,
             record.task_id,
+            record.project_id,
             record.state_version_observed,
             record.objective,
             JSON.stringify(record.options),
@@ -1586,7 +2789,7 @@ export class PcmService {
           entity: record,
           entityId: record.id,
           taskId: record.task_id,
-          projectId: taskRow?.project_id ?? null,
+          projectId: record.project_id,
           summary: `Recorded decision ${record.id} for task ${record.task_id}: "${record.chosen_option}"`,
           evidenceRefs: record.evidence_refs,
           stateVersions: { [`task:${record.task_id}:observed`]: record.state_version_observed },
@@ -1649,8 +2852,24 @@ export class PcmService {
       eventType: 'artifact.registered',
       rawInput: input,
       mutate: (now) => {
-        if (taskId) this.assertEntityInNamespace('tasks', taskId, 'Task');
-        if (projectId) this.assertEntityInNamespace('projects', projectId, 'Project');
+        let resolvedProjectId = projectId;
+        if (taskId) {
+          this.assertEntityInNamespace('tasks', taskId, 'Task');
+          const taskRow = this.db.get<{ project_id: string | null }>('SELECT project_id FROM tasks WHERE id = ? AND namespace_id = ?', [taskId, this.namespace]);
+          const taskProjectId = taskRow?.project_id ?? null;
+          if (projectId) this.assertEntityInNamespace('projects', projectId, 'Project');
+          if (resolvedProjectId && taskProjectId && taskProjectId !== resolvedProjectId) {
+            throw new PcmError(
+              'INVALID_INPUT',
+              `Artifact project_id "${resolvedProjectId}" conflicts with task "${taskId}" project_id "${taskProjectId}"`
+            );
+          }
+          if (!resolvedProjectId && taskProjectId) {
+            resolvedProjectId = taskProjectId;
+          }
+        } else if (projectId) {
+          this.assertEntityInNamespace('projects', projectId, 'Project');
+        }
         const id = input.id !== undefined ? assertNonEmptyString(input.id, 'id', MAX_SHORT_TEXT_LENGTH) : this.newId('art');
         this.assertIdAvailable('artifacts', id);
 
@@ -1658,7 +2877,7 @@ export class PcmService {
           id,
           namespace_id: this.namespace,
           task_id: taskId,
-          project_id: projectId,
+          project_id: resolvedProjectId,
           name,
           description,
           type,
@@ -1743,6 +2962,7 @@ export class PcmService {
     assertNoCallerNamespaceSpoofing(input, this.namespace);
     assertNoSecrets(input, 'runtime_route_append');
     const taskId = assertNonEmptyString(input.task_id, 'task_id', MAX_SHORT_TEXT_LENGTH);
+    const requestedProjectId = assertOptionalString(input.project_id, 'project_id', MAX_SHORT_TEXT_LENGTH);
     const routeSummary = assertNonEmptyString(input.route_summary, 'route_summary', MAX_TEXT_LENGTH);
     const status = assertEnum(input.status, RUNTIME_ROUTE_STATUS_VALUES, 'status');
     const assessmentConfidence = assertUnitInterval(input.assessment_confidence, 'assessment_confidence');
@@ -1758,7 +2978,16 @@ export class PcmService {
       rawInput: input,
       mutate: (now) => {
         this.assertEntityInNamespace('tasks', taskId, 'Task');
+        if (requestedProjectId) this.assertEntityInNamespace('projects', requestedProjectId, 'Project');
         const taskRow = this.db.get<{ project_id: string | null }>('SELECT project_id FROM tasks WHERE id = ? AND namespace_id = ?', [taskId, this.namespace]);
+        const taskProjectId = taskRow?.project_id ?? null;
+        if (requestedProjectId && taskProjectId && taskProjectId !== requestedProjectId) {
+          throw new PcmError(
+            'INVALID_INPUT',
+            `Runtime route project_id "${requestedProjectId}" conflicts with task "${taskId}" project_id "${taskProjectId}"`
+          );
+        }
+        const resolvedProjectId = requestedProjectId ?? taskProjectId;
         const id = input.id !== undefined ? assertNonEmptyString(input.id, 'id', MAX_SHORT_TEXT_LENGTH) : this.newId('route');
         this.assertIdAvailable('runtime_routes', id);
 
@@ -1766,6 +2995,7 @@ export class PcmService {
           id,
           namespace_id: this.namespace,
           task_id: taskId,
+          project_id: resolvedProjectId,
           route_summary: routeSummary,
           status,
           assessment_confidence: assessmentConfidence,
@@ -1778,14 +3008,15 @@ export class PcmService {
         };
         this.db.run(
           `INSERT INTO runtime_routes (
-            id, namespace_id, task_id, route_summary, status,
+            id, namespace_id, task_id, project_id, route_summary, status,
             assessment_confidence, selection_probability, suitability_score,
             observations_json, evidence_refs_json, next_action, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             record.id,
             record.namespace_id,
             record.task_id,
+            record.project_id,
             record.route_summary,
             record.status,
             record.assessment_confidence,
@@ -1801,7 +3032,7 @@ export class PcmService {
           entity: record,
           entityId: record.id,
           taskId: record.task_id,
-          projectId: taskRow?.project_id ?? null,
+          projectId: record.project_id,
           summary: `Recorded runtime route ${record.id} for task ${record.task_id} [${record.status}]`,
           evidenceRefs: record.evidence_refs,
         };
@@ -1865,6 +3096,7 @@ export class PcmService {
     assertNoSecrets(input, 'capability_observation_record');
 
     const machineOrRuntimeId = assertNonEmptyString(input.machine_or_runtime_id, 'machine_or_runtime_id', MAX_SHORT_TEXT_LENGTH);
+    const projectId = assertOptionalString(input.project_id, 'project_id', MAX_SHORT_TEXT_LENGTH);
     const kind = assertEnum(input.kind, CAPABILITY_OBSERVATION_KINDS, 'kind');
     const backend = assertOptionalString(input.backend, 'backend', 128);
     const observations = assertObject(input.observations, 'observations');
@@ -1881,6 +3113,7 @@ export class PcmService {
       eventType: 'capability_observation.recorded',
       rawInput: input,
       mutate: (now) => {
+        if (projectId) this.assertEntityInNamespace('projects', projectId, 'Project');
         if (sourceReceiptId) this.assertEntityInNamespace('receipts', sourceReceiptId, 'Receipt');
         const id = input.id !== undefined ? assertNonEmptyString(input.id, 'id', MAX_SHORT_TEXT_LENGTH) : this.newId('cap');
         this.assertIdAvailable('capability_observations', id);
@@ -1888,6 +3121,7 @@ export class PcmService {
         const baseRecord: CapabilityObservationRecord = {
           id,
           namespace_id: this.namespace,
+          project_id: projectId,
           machine_or_runtime_id: machineOrRuntimeId,
           kind,
           backend,
@@ -1900,12 +3134,13 @@ export class PcmService {
         };
         this.db.run(
           `INSERT INTO capability_observations (
-            id, namespace_id, machine_or_runtime_id, kind, backend,
+            id, namespace_id, project_id, machine_or_runtime_id, kind, backend,
             observations_json, measurement_method, measured_at, valid_until, source_receipt_id, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             baseRecord.id,
             baseRecord.namespace_id,
+            baseRecord.project_id,
             baseRecord.machine_or_runtime_id,
             baseRecord.kind,
             baseRecord.backend,
@@ -1920,6 +3155,7 @@ export class PcmService {
         return {
           entity: this.attachFreshness(baseRecord, now),
           entityId: baseRecord.id,
+          projectId: baseRecord.project_id,
           summary: `Recorded ${baseRecord.kind} observation ${baseRecord.id} for "${baseRecord.machine_or_runtime_id}"`,
         };
       },
@@ -1930,6 +3166,7 @@ export class PcmService {
     const input = assertObject(rawInput, 'capability_observation_get');
     assertNoCallerNamespaceSpoofing(input, this.namespace);
     const { limit, offset } = validatePagination(input);
+    const projectId = assertOptionalString(input.project_id, 'project_id', MAX_SHORT_TEXT_LENGTH);
     const machineOrRuntimeId = assertOptionalString(input.machine_or_runtime_id, 'machine_or_runtime_id', MAX_SHORT_TEXT_LENGTH);
     const kind = input.kind !== undefined ? assertEnum(input.kind, CAPABILITY_OBSERVATION_KINDS, 'kind') : null;
     const backend = assertOptionalString(input.backend, 'backend', 128);
@@ -1937,6 +3174,10 @@ export class PcmService {
 
     const whereClauses = ['namespace_id = ?'];
     const params: unknown[] = [this.namespace];
+    if (projectId) {
+      whereClauses.push('project_id = ?');
+      params.push(projectId);
+    }
     if (machineOrRuntimeId) {
       whereClauses.push('machine_or_runtime_id = ?');
       params.push(machineOrRuntimeId);
@@ -1976,7 +3217,7 @@ export class PcmService {
     const idempotencyKey = assertOptionalString(input.idempotency_key, 'idempotency_key', MAX_SHORT_TEXT_LENGTH);
     const eventType = assertNonEmptyString(input.event_type, 'event_type', 128);
     const operation = assertNonEmptyString(input.operation, 'operation', 128);
-    const actorAttribution = assertOptionalString(input.actor_attribution, 'actor_attribution', MAX_SHORT_TEXT_LENGTH);
+    const actorAttribution = this.resolveActorAttribution(input);
     const outcome = assertEnum(input.outcome, RECEIPT_OUTCOME_VALUES, 'outcome');
     const summary = assertNonEmptyString(input.summary, 'summary', MAX_TEXT_LENGTH);
     const evidenceRefs = assertStringArray(input.evidence_refs, 'evidence_refs');
@@ -1993,8 +3234,12 @@ export class PcmService {
         stateVersions[k] = v;
       }
     }
-    const metadata =
-      input.metadata !== undefined && input.metadata !== null ? redactSecrets(assertObject(input.metadata, 'metadata')) : null;
+    const rawMeta =
+      input.metadata !== undefined && input.metadata !== null ? redactSecrets(assertObject(input.metadata, 'metadata')) : {};
+    const metadata: Record<string, unknown> = {
+      ...rawMeta,
+      verified_actor: this.buildVerifiedActorMetadata(),
+    };
     const payloadHash = idempotencyKey ? computePayloadHash('receipt_append', input) : null;
 
     return this.db.transaction(() => {
@@ -2267,6 +3512,10 @@ export class PcmService {
     assertNoCallerNamespaceSpoofing(input, this.namespace);
     const taskId = assertOptionalString(input.task_id, 'task_id', MAX_SHORT_TEXT_LENGTH);
     let projectId = assertOptionalString(input.project_id, 'project_id', MAX_SHORT_TEXT_LENGTH);
+    if (input.include_all_project_entities !== undefined && typeof input.include_all_project_entities !== 'boolean') {
+      throw new PcmError('INVALID_INPUT', 'include_all_project_entities must be a boolean');
+    }
+    const includeAllProjectEntities = input.include_all_project_entities === true;
     if (!taskId && !projectId) {
       throw new PcmError('INVALID_INPUT', 'context_bundle_get requires task_id or project_id');
     }
@@ -2294,6 +3543,257 @@ export class PcmService {
       if (!projectId && task.project_id) projectId = task.project_id;
     }
 
+    const now = this.nowIso();
+
+    if (includeAllProjectEntities) {
+      if (!projectId) {
+        throw new PcmError('INVALID_INPUT', 'include_all_project_entities=true requires a resolvable project_id');
+      }
+      const project = this.projectGet({ id: projectId });
+      const knowledgeNav = task ? this.knowledgeNavigationGet({ task_id: task.id }) : null;
+      const auditLimit = 1000;
+
+      const tasksTotal = Number(
+        this.db.get<{ cnt: number }>(
+          'SELECT COUNT(*) as cnt FROM tasks WHERE namespace_id = ? AND project_id = ?',
+          [this.namespace, project.id]
+        )?.cnt ?? 0
+      );
+      const taskItems = this.db
+        .all(
+          'SELECT * FROM tasks WHERE namespace_id = ? AND project_id = ? ORDER BY created_at ASC, id ASC LIMIT ?',
+          [this.namespace, project.id, auditLimit]
+        )
+        .map(mapTaskRow);
+
+      const projMemWhere =
+        "namespace_id = ? AND status = 'active' AND (expires_at IS NULL OR expires_at > ?) AND (project_id = ? OR task_id IN (SELECT id FROM tasks WHERE namespace_id = ? AND project_id = ?))";
+      const projMemParams: unknown[] = [this.namespace, now, project.id, this.namespace, project.id];
+      const projectMemoriesTotal = Number(
+        this.db.get<{ cnt: number }>(`SELECT COUNT(*) as cnt FROM memories WHERE ${projMemWhere}`, projMemParams)?.cnt ?? 0
+      );
+      const projectMemoryItems = this.db
+        .all(`SELECT * FROM memories WHERE ${projMemWhere} ORDER BY updated_at DESC, id ASC LIMIT ?`, [
+          ...projMemParams,
+          auditLimit,
+        ])
+        .map(mapMemoryRow);
+
+      const userMemWhere =
+        "namespace_id = ? AND status = 'active' AND (expires_at IS NULL OR expires_at > ?) AND scope = 'user' AND project_id IS NULL AND task_id IS NULL";
+      const userMemParams: unknown[] = [this.namespace, now];
+      const userMemoriesTotal = Number(
+        this.db.get<{ cnt: number }>(`SELECT COUNT(*) as cnt FROM memories WHERE ${userMemWhere}`, userMemParams)?.cnt ?? 0
+      );
+      const userMemoryItems = this.db
+        .all(`SELECT * FROM memories WHERE ${userMemWhere} ORDER BY updated_at DESC, id ASC LIMIT ?`, [
+          ...userMemParams,
+          auditLimit,
+        ])
+        .map(mapMemoryRow);
+
+      const decWhere =
+        'namespace_id = ? AND (project_id = ? OR task_id IN (SELECT id FROM tasks WHERE namespace_id = ? AND project_id = ?))';
+      const decParams: unknown[] = [this.namespace, project.id, this.namespace, project.id];
+      const decisionsTotal = Number(
+        this.db.get<{ cnt: number }>(`SELECT COUNT(*) as cnt FROM decisions WHERE ${decWhere}`, decParams)?.cnt ?? 0
+      );
+      const decisionItems = this.db
+        .all(`SELECT * FROM decisions WHERE ${decWhere} ORDER BY created_at DESC, id ASC LIMIT ?`, [...decParams, auditLimit])
+        .map(mapDecisionRow);
+
+      const artWhere =
+        'namespace_id = ? AND (project_id = ? OR task_id IN (SELECT id FROM tasks WHERE namespace_id = ? AND project_id = ?))';
+      const artParams: unknown[] = [this.namespace, project.id, this.namespace, project.id];
+      const artifactsTotal = Number(
+        this.db.get<{ cnt: number }>(`SELECT COUNT(*) as cnt FROM artifacts WHERE ${artWhere}`, artParams)?.cnt ?? 0
+      );
+      const artifactItems = this.db
+        .all(`SELECT * FROM artifacts WHERE ${artWhere} ORDER BY created_at DESC, id ASC LIMIT ?`, [...artParams, auditLimit])
+        .map(mapArtifactRow);
+
+      const routeWhere =
+        'namespace_id = ? AND (project_id = ? OR task_id IN (SELECT id FROM tasks WHERE namespace_id = ? AND project_id = ?))';
+      const routeParams: unknown[] = [this.namespace, project.id, this.namespace, project.id];
+      const routesTotal = Number(
+        this.db.get<{ cnt: number }>(`SELECT COUNT(*) as cnt FROM runtime_routes WHERE ${routeWhere}`, routeParams)?.cnt ?? 0
+      );
+      const routeItems = this.db
+        .all(`SELECT * FROM runtime_routes WHERE ${routeWhere} ORDER BY created_at DESC, id ASC LIMIT ?`, [
+          ...routeParams,
+          auditLimit,
+        ])
+        .map(mapRuntimeRouteRow);
+
+      const capObsTotal = Number(
+        this.db.get<{ cnt: number }>(
+          'SELECT COUNT(*) as cnt FROM capability_observations WHERE namespace_id = ? AND project_id = ?',
+          [this.namespace, project.id]
+        )?.cnt ?? 0
+      );
+      const capObsItems = this.db
+        .all(
+          'SELECT * FROM capability_observations WHERE namespace_id = ? AND project_id = ? ORDER BY measured_at DESC, id ASC LIMIT ?',
+          [this.namespace, project.id, auditLimit]
+        )
+        .map((r) => this.attachFreshness(mapCapabilityObservationRow(r), now));
+
+      const rcptWhere =
+        'namespace_id = ? AND (project_id = ? OR task_id IN (SELECT id FROM tasks WHERE namespace_id = ? AND project_id = ?))';
+      const rcptParams: unknown[] = [this.namespace, project.id, this.namespace, project.id];
+      const receiptsTotal = Number(
+        this.db.get<{ cnt: number }>(`SELECT COUNT(*) as cnt FROM receipts WHERE ${rcptWhere}`, rcptParams)?.cnt ?? 0
+      );
+      const receiptItems = this.db
+        .all(`SELECT * FROM receipts WHERE ${rcptWhere} ORDER BY timestamp DESC, id ASC LIMIT ?`, [...rcptParams, auditLimit])
+        .map(mapReceiptRow);
+
+      const tasksOmitted = Math.max(0, tasksTotal - taskItems.length);
+      const projectMemoriesOmitted = Math.max(0, projectMemoriesTotal - projectMemoryItems.length);
+      const userMemoriesOmitted = Math.max(0, userMemoriesTotal - userMemoryItems.length);
+      const decisionsOmitted = Math.max(0, decisionsTotal - decisionItems.length);
+      const artifactsOmitted = Math.max(0, artifactsTotal - artifactItems.length);
+      const routesOmitted = Math.max(0, routesTotal - routeItems.length);
+      const capObsOmitted = Math.max(0, capObsTotal - capObsItems.length);
+      const receiptsOmitted = Math.max(0, receiptsTotal - receiptItems.length);
+
+      const entityVersions: Record<string, number> = {
+        profile: profile.version,
+        [`project:${project.id}`]: project.version,
+        ...(knowledgeNav && task ? { [`knowledge_navigation:${task.id}`]: knowledgeNav.version } : {}),
+      };
+      for (const t of taskItems) {
+        entityVersions[`task:${t.id}`] = t.version;
+      }
+      for (const m of projectMemoryItems) {
+        entityVersions[`memory:${m.id}`] = m.version;
+      }
+
+      return {
+        namespace_id: this.namespace,
+        generated_at: now,
+        bounded: false,
+        audit_limit_per_section: auditLimit,
+        entity_versions: entityVersions,
+        omitted_sections: {
+          tasks_omitted: tasksOmitted,
+          project_and_task_memories_omitted: projectMemoriesOmitted,
+          memories_omitted: userMemoriesOmitted,
+          decisions_omitted: decisionsOmitted,
+          artifacts_omitted: artifactsOmitted,
+          runtime_routes_omitted: routesOmitted,
+          capability_observations_omitted: capObsOmitted,
+          receipts_omitted: receiptsOmitted,
+          unrelated_projects_excluded: true,
+          archived_memories_excluded: true,
+        },
+        profile,
+        project,
+        task: task
+          ? {
+              id: task.id,
+              project_id: task.project_id,
+              title: task.title,
+              initial_request_summary: task.initial_request_summary,
+              confirmed_specification: task.confirmed_specification,
+              constraints: task.constraints,
+              assumptions: task.assumptions,
+              acceptance_criteria: task.acceptance_criteria,
+              status: task.status,
+              priority: task.priority,
+              current_stage: task.current_stage,
+              assignments: task.assignments,
+              dependency_refs: task.dependency_refs,
+              open_questions: task.open_questions,
+              blockers: task.blockers,
+              verification_status: task.verification_status,
+              provenance: task.provenance,
+              version: task.version,
+              created_at: task.created_at,
+              updated_at: task.updated_at,
+            }
+          : null,
+        knowledge_navigation: knowledgeNav,
+        tasks: {
+          items: taskItems.map((t) => ({
+            id: t.id,
+            project_id: t.project_id,
+            title: t.title,
+            initial_request_summary: t.initial_request_summary,
+            confirmed_specification: t.confirmed_specification,
+            constraints: t.constraints,
+            assumptions: t.assumptions,
+            acceptance_criteria: t.acceptance_criteria,
+            status: t.status,
+            priority: t.priority,
+            current_stage: t.current_stage,
+            assignments: t.assignments,
+            dependency_refs: t.dependency_refs,
+            open_questions: t.open_questions,
+            blockers: t.blockers,
+            verification_status: t.verification_status,
+            provenance: t.provenance,
+            version: t.version,
+            created_at: t.created_at,
+            updated_at: t.updated_at,
+          })),
+          total_count: tasksTotal,
+          returned_count: taskItems.length,
+          omitted_count: tasksOmitted,
+          truncated: tasksOmitted > 0,
+        },
+        project_and_task_memories: {
+          items: projectMemoryItems,
+          total_count: projectMemoriesTotal,
+          returned_count: projectMemoryItems.length,
+          omitted_count: projectMemoriesOmitted,
+          truncated: projectMemoriesOmitted > 0,
+        },
+        relevant_memories: {
+          items: userMemoryItems,
+          total_count: userMemoriesTotal,
+          returned_count: userMemoryItems.length,
+          omitted_count: userMemoriesOmitted,
+          truncated: userMemoriesOmitted > 0,
+        },
+        decisions: {
+          items: decisionItems,
+          total_count: decisionsTotal,
+          returned_count: decisionItems.length,
+          omitted_count: decisionsOmitted,
+          truncated: decisionsOmitted > 0,
+        },
+        artifacts: {
+          items: artifactItems,
+          total_count: artifactsTotal,
+          returned_count: artifactItems.length,
+          omitted_count: artifactsOmitted,
+          truncated: artifactsOmitted > 0,
+        },
+        runtime_routes: {
+          items: routeItems,
+          total_count: routesTotal,
+          returned_count: routeItems.length,
+          omitted_count: routesOmitted,
+          truncated: routesOmitted > 0,
+        },
+        capability_observations: {
+          items: capObsItems,
+          total_count: capObsTotal,
+          returned_count: capObsItems.length,
+          omitted_count: capObsOmitted,
+          truncated: capObsOmitted > 0,
+        },
+        recent_receipts: {
+          items: receiptItems,
+          total_count: receiptsTotal,
+          returned_count: receiptItems.length,
+          omitted_count: receiptsOmitted,
+          truncated: receiptsOmitted > 0,
+        },
+      };
+    }
+
     const project = projectId ? this.projectGet({ id: projectId }) : null;
     const knowledgeNav = task ? this.knowledgeNavigationGet({ task_id: task.id }) : null;
     const decisionsResult = task ? this.decisionList({ task_id: task.id, limit: maxDecisions, offset: 0 }) : { items: [], total_count: 0 };
@@ -2311,7 +3811,6 @@ export class PcmService {
         ? this.receiptSearch({ project_id: project.id, limit: maxReceipts, offset: 0 })
         : { items: [], total_count: 0 };
 
-    const now = this.nowIso();
     const memWhere = ['namespace_id = ?', "status = 'active'", '(expires_at IS NULL OR expires_at > ?)'];
     const memParams: unknown[] = [this.namespace, now];
     if (task && project) {

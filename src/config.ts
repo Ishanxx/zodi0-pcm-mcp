@@ -4,7 +4,7 @@ import * as path from 'node:path';
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error' | 'silent';
 export type TransportMode = 'stdio' | 'http';
-export type ToolProfile = 'core' | 'full';
+export type ToolProfile = 'core' | 'standard' | 'full';
 
 export interface PcmConfig {
   transport: TransportMode;
@@ -16,6 +16,8 @@ export interface PcmConfig {
   trustProxy: boolean;
   enableSseStream: boolean;
   toolProfile: ToolProfile;
+  extraTools: string[];
+  disabledTools: string[];
   dataDir: string;
   dbPath: string;
   namespace: string;
@@ -122,6 +124,9 @@ export function loadConfig(overrides?: Partial<PcmConfig> & { env?: NodeJS.Proce
     'https://chat.openai.com',
     'https://grok.com',
     'https://x.ai',
+    'https://gemini.google.com',
+    'https://antigravity.google',
+    'https://antigravity.google.com',
   ];
   const envAllowedOrigins = parseCsvList(env.PCM_ALLOWED_ORIGINS);
   const allowedOrigins =
@@ -131,7 +136,12 @@ export function loadConfig(overrides?: Partial<PcmConfig> & { env?: NodeJS.Proce
   const enableSseStream = overrides?.enableSseStream ?? parseBool(env.PCM_ENABLE_SSE_STREAM, false);
 
   const rawProfile = (overrides?.toolProfile ?? env.PCM_TOOL_PROFILE ?? 'full').toLowerCase().trim();
-  const toolProfile: ToolProfile = rawProfile === 'core' ? 'core' : 'full';
+  const toolProfile: ToolProfile =
+    rawProfile === 'core' ? 'core' : rawProfile === 'standard' ? 'standard' : 'full';
+  const normalizeToolList = (list: readonly string[]): string[] =>
+    Array.from(new Set(list.map((s) => s.trim().toLowerCase()).filter((s) => s.length > 0)));
+  const extraTools = normalizeToolList(overrides?.extraTools ?? parseCsvList(env.PCM_EXTRA_TOOLS));
+  const disabledTools = normalizeToolList(overrides?.disabledTools ?? parseCsvList(env.PCM_DISABLED_TOOLS));
 
   const defaultDataDir = path.join(os.homedir(), '.local', 'share', 'zyrog2i-pcm');
   const rawDataDir = overrides?.dataDir ?? env.PCM_DATA_DIR ?? defaultDataDir;
@@ -187,6 +197,8 @@ export function loadConfig(overrides?: Partial<PcmConfig> & { env?: NodeJS.Proce
     trustProxy,
     enableSseStream,
     toolProfile,
+    extraTools,
+    disabledTools,
     dataDir,
     dbPath,
     namespace: rawNamespace,

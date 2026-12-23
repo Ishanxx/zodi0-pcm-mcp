@@ -8,7 +8,7 @@ import {
 import { AuthService } from '../services/auth-service.js';
 import { SqliteDatabase } from '../storage/database.js';
 import { handleAdminRoute } from './admin-routes.js';
-import { renderConnectPortalHtml } from './connect-ui.js';
+import { CONNECT_PORTAL_JS, renderConnectPortalHtml } from './connect-ui.js';
 import { handleMcpHttpRoute } from './mcp-route.js';
 import { handleOAuthRoute } from './oauth-routes.js';
 import {
@@ -16,6 +16,7 @@ import {
   getClientIp,
   isAllowedHost,
   sendHtml,
+  sendJavaScript,
   sendJson,
 } from './utils.js';
 
@@ -98,9 +99,28 @@ export function createPcmHttpServer(configOverrides?: Partial<PcmConfig>): PcmHt
         return;
       }
 
+      // Favicon shortcut (avoid harmless 404 console noise on mobile browsers)
+      if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/favicon.ico') {
+        res.statusCode = 204;
+        res.end();
+        return;
+      }
+
+      // Connect Portal JS asset (strict CSP script-src 'self' — zero inline scripts)
+      if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/connect.js') {
+        sendJavaScript(res, 200, req.method === 'HEAD' ? '' : CONNECT_PORTAL_JS);
+        return;
+      }
+
       // Connect Portal UI
-      if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/connect')) {
-        sendHtml(res, 200, renderConnectPortalHtml(config));
+      if ((req.method === 'GET' || req.method === 'HEAD') && (url.pathname === '/' || url.pathname === '/connect')) {
+        sendHtml(
+          res,
+          200,
+          req.method === 'HEAD' ? '' : renderConnectPortalHtml(config),
+          undefined,
+          { scriptSrc: "'self'", formAction: "'self'" }
+        );
         return;
       }
 

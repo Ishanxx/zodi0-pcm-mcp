@@ -92,6 +92,7 @@ export function mapProjectRow(row: Record<string, unknown>): ProjectRecord {
     objectives: safeJsonParse<string[]>(row.objectives_json, []),
     constraints: safeJsonParse<string[]>(row.constraints_json, []),
     status: row.status as ProjectStatus,
+    merged_into_project_id: row.merged_into_project_id ? String(row.merged_into_project_id) : null,
     version: Number(row.version),
     provenance: safeJsonParse<ProvenanceInfo | null>(row.provenance_json, null),
     created_at: String(row.created_at),
@@ -135,6 +136,7 @@ export function mapDecisionRow(row: Record<string, unknown>): DecisionRecord {
     id: String(row.id),
     namespace_id: String(row.namespace_id),
     task_id: String(row.task_id),
+    project_id: row.project_id ? String(row.project_id) : null,
     state_version_observed: Number(row.state_version_observed),
     objective: String(row.objective),
     options: safeJsonParse<DecisionOption[]>(row.options_json, []),
@@ -176,6 +178,7 @@ export function mapRuntimeRouteRow(row: Record<string, unknown>): RuntimeRouteRe
     id: String(row.id),
     namespace_id: String(row.namespace_id),
     task_id: String(row.task_id),
+    project_id: row.project_id ? String(row.project_id) : null,
     route_summary: String(row.route_summary),
     status: row.status as RuntimeRouteStatus,
     assessment_confidence:
@@ -203,6 +206,7 @@ export function mapCapabilityObservationRow(
   return {
     id: String(row.id),
     namespace_id: String(row.namespace_id),
+    project_id: row.project_id ? String(row.project_id) : null,
     machine_or_runtime_id: String(row.machine_or_runtime_id),
     kind: row.kind as CapabilityObservationKind,
     backend: row.backend ? String(row.backend) : null,
