@@ -73,8 +73,8 @@ export class DoSqliteDriver implements DatabaseDriver {
   }
 
   public version(): string {
-    const row = this.get<{ v: string }>('SELECT sqlite_version() as v');
-    return row ? String(row.v) : 'unknown';
+    // Cloudflare Durable Object SQLite disables the sqlite_version() SQL function.
+    return 'cloudflare-durable-object-sqlite';
   }
 
   public exec(sql: string): void {
