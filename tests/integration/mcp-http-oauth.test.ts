@@ -120,7 +120,14 @@ test('Full HTTP + OAuth 2.1 (offline_access) + API key + Railway sleep/wake Mcp-
     assert.equal(consentGet.status, 200);
     const authCsp = consentGet.headers.get('content-security-policy') ?? '';
     assert.ok(authCsp.includes("script-src 'none'"), `Expected script-src 'none' on consent page, got: ${authCsp}`);
-    for (const host of ['https://claude.ai', 'https://grok.com', 'https://gemini.google.com', 'https://chatgpt.com']) {
+    for (const host of [
+      'https://claude.ai',
+      'https://grok.com',
+      'https://gemini.google.com',
+      'https://chatgpt.com',
+      'https://antigravity.google',
+      'https://antigravity.google.com',
+    ]) {
       assert.ok(authCsp.includes(host), `OAuth form-action CSP must include ${host}`);
     }
 

@@ -32,7 +32,7 @@ export function isAllowedHost(req: http.IncomingMessage, config: PcmConfig): boo
 }
 
 export const OAUTH_FORM_ACTION_CSP =
-  "'self' https: https://claude.ai https://chatgpt.com https://chat.openai.com https://grok.com https://x.ai https://gemini.google.com http://127.0.0.1:* http://localhost:*";
+  "'self' https: https://claude.ai https://chatgpt.com https://chat.openai.com https://grok.com https://x.ai https://gemini.google.com https://antigravity.google https://antigravity.google.com http://127.0.0.1:* http://localhost:*";
 
 export interface HtmlSecurityOptions {
   scriptSrc?: string;

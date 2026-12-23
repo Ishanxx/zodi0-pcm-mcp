@@ -101,6 +101,15 @@ PCM_TRANSPORT=stdio PCM_DATA_DIR=./data node dist/index.js --transport stdio
 
 Example: `PCM_TOOL_PROFILE=core` + `PCM_EXTRA_TOOLS=pcm_project_create,pcm_memory_update` exposes 10 tools by default, while `PCM_TOOL_PROFILE=standard` + `PCM_DISABLED_TOOLS=pcm_memory_forget` exposes 11 tools everywhere (and `/connect` reflects the exact resulting counts live on each pill).
 
+#### OAuth `resource` URL Matching Note
+- `/.well-known/oauth-protected-resource/api/mcp` advertises `resource: "https://YOUR-DOMAIN/api/mcp"` (no query string).
+- On `/oauth/authorize`, the server validates the `resource` indicator strictly by **origin** (`parsed.origin === new URL(PCM_PUBLIC_URL).origin`), so connectors configured with `?profile=core`, `?profile=standard`, or `?profile=full` pass OAuth 2.1 validation cleanly while keeping a single HTTPS origin.
+
+### Automatic Attribution & Receipt Diffs
+- When a caller omits `actor_attribution`, the server populates it automatically from the session's MCP `clientInfo.name`, OAuth `client_name`/`client_id`, or API-key label.
+- Every write receipt always records an immutable `metadata.verified_actor` block from server-verified auth state (caller-supplied `actor_attribution` or `metadata.verified_actor` can never overwrite or hide it), plus compact `changed_fields` and optional `change_summary`.
+- Tasks, projects, and memories automatically record `provenance.created_by` and `provenance.last_updated_by`.
+
 ---
 
 ## Deploy on Railway (Primary — Phone-Browser Friendly, Free Serverless Tier)

@@ -91,9 +91,21 @@ export interface MutationResult<T> {
   idempotent_replay: boolean;
 }
 
+export interface VerifiedActorIdentity {
+  display: string;
+  auth_method: 'oauth' | 'api_key' | 'stdio' | 'system';
+  session_client_name?: string | null;
+  client_name?: string | null;
+  client_id?: string | null;
+  credential_id?: string | null;
+  api_key_label?: string | null;
+  user_email?: string | null;
+}
+
 export interface PcmServiceOptions {
   namespace?: string;
   exposeHostPaths?: boolean;
+  actorIdentity?: VerifiedActorIdentity;
 }
 
 const DEFAULT_STALE_THRESHOLDS_SECONDS: Record<string, number> = {
@@ -118,10 +130,25 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+function computeChangedFields(
+  before: Record<string, unknown>,
+  after: Record<string, unknown>,
+  keys: readonly string[]
+): string[] {
+  const changed: string[] = [];
+  for (const key of keys) {
+    if (canonicalizeJson(before[key]) !== canonicalizeJson(after[key])) {
+      changed.push(key);
+    }
+  }
+  return changed;
+}
+
 export class PcmService {
   public readonly db: SqliteDatabase;
   public readonly config: PcmConfig;
   public readonly logger: StderrLogger;
+  public readonly actorIdentity: VerifiedActorIdentity;
   private readonly boundNamespace: string;
   private readonly exposeHostPaths: boolean;
 
@@ -136,6 +163,10 @@ export class PcmService {
     this.boundNamespace = options?.namespace ?? config.namespace;
     this.exposeHostPaths = options?.exposeHostPaths ?? config.transport === 'stdio';
     this.logger = logger ?? new DefaultLogger(config.logLevel, this.boundNamespace);
+    this.actorIdentity = options?.actorIdentity ?? {
+      display: this.exposeHostPaths ? 'stdio:local' : 'system:internal',
+      auth_method: this.exposeHostPaths ? 'stdio' : 'system',
+    };
   }
 
   public get namespace(): string {
@@ -161,6 +192,37 @@ export class PcmService {
     return this.boundNamespace === this.config.namespace
       ? this.config.exportDir
       : path.join(this.config.exportDir, this.boundNamespace);
+  }
+
+  private resolveActorAttribution(rawInput: Record<string, unknown>): string {
+    const callerLabel = assertOptionalString(rawInput.actor_attribution, 'actor_attribution', MAX_SHORT_TEXT_LENGTH);
+    if (callerLabel && callerLabel.trim().length > 0) {
+      return callerLabel.trim();
+    }
+    return this.actorIdentity.display;
+  }
+
+  private buildVerifiedActorMetadata(): Record<string, unknown> {
+    const meta: Record<string, unknown> = {
+      auth_method: this.actorIdentity.auth_method,
+      display: this.actorIdentity.display,
+    };
+    if (this.actorIdentity.session_client_name) {
+      meta.mcp_client_name = this.actorIdentity.session_client_name;
+    }
+    if (this.actorIdentity.client_name) {
+      meta.client_name = this.actorIdentity.client_name;
+    }
+    if (this.actorIdentity.client_id) {
+      meta.client_id = this.actorIdentity.client_id;
+    }
+    if (this.actorIdentity.api_key_label) {
+      meta.api_key_label = this.actorIdentity.api_key_label;
+    }
+    if (this.actorIdentity.credential_id) {
+      meta.credential_id = this.actorIdentity.credential_id;
+    }
+    return meta;
   }
 
   private validateProvenance(raw: unknown): ProvenanceInfo | null {
@@ -192,6 +254,26 @@ export class PcmService {
             ),
           }
         : {}),
+    };
+  }
+
+  private applyCreateProvenance(raw: unknown): ProvenanceInfo {
+    const base = this.validateProvenance(raw) ?? {};
+    return {
+      ...base,
+      created_by: this.actorIdentity.display,
+      last_updated_by: this.actorIdentity.display,
+    };
+  }
+
+  private applyUpdateProvenance(existing: ProvenanceInfo | null, raw: unknown): ProvenanceInfo {
+    const validated = raw !== undefined ? this.validateProvenance(raw) : null;
+    const createdBy = existing?.created_by ?? this.actorIdentity.display;
+    return {
+      ...(existing ?? {}),
+      ...(validated ?? {}),
+      created_by: createdBy,
+      last_updated_by: this.actorIdentity.display,
     };
   }
 
@@ -239,6 +321,8 @@ export class PcmService {
       artifactRefs?: string[];
       stateVersions?: Record<string, number>;
       metadata?: Record<string, unknown>;
+      changedFields?: string[];
+      changeSummary?: string | null;
     };
   }): MutationResult<T> {
     const { operation, eventType, rawInput, mutate } = params;
@@ -246,7 +330,11 @@ export class PcmService {
 
     const idempotencyKey = assertOptionalString(rawInput.idempotency_key, 'idempotency_key', MAX_SHORT_TEXT_LENGTH);
     const correlationId = assertOptionalString(rawInput.correlation_id, 'correlation_id', MAX_SHORT_TEXT_LENGTH);
-    const actorAttribution = assertOptionalString(rawInput.actor_attribution, 'actor_attribution', MAX_SHORT_TEXT_LENGTH);
+    const actorAttribution = this.resolveActorAttribution(rawInput);
+    const callerChangeSummary = assertOptionalString(rawInput.change_summary, 'change_summary', MAX_POINTER_TEXT_LENGTH);
+    if (callerChangeSummary) {
+      assertNoSecrets(callerChangeSummary, 'change_summary');
+    }
     const payloadHash = idempotencyKey ? computePayloadHash(operation, rawInput) : null;
 
     return this.db.transaction(() => {
@@ -279,7 +367,21 @@ export class PcmService {
 
       const receiptId = this.newId('rcpt');
       const safeSummary = redactSecrets(mutationOut.summary);
-      const safeMetadata = mutationOut.metadata ? redactSecrets(mutationOut.metadata) : null;
+      const baseMeta = mutationOut.metadata ? redactSecrets(mutationOut.metadata) : {};
+      const finalChangeSummary = callerChangeSummary
+        ? redactSecrets(callerChangeSummary)
+        : mutationOut.changeSummary
+          ? redactSecrets(mutationOut.changeSummary)
+          : null;
+      const mergedMetadata: Record<string, unknown> = {
+        ...baseMeta,
+        ...(mutationOut.changedFields && mutationOut.changedFields.length > 0
+          ? { changed_fields: mutationOut.changedFields }
+          : {}),
+        ...(finalChangeSummary ? { change_summary: finalChangeSummary } : {}),
+        // Always last so caller-supplied metadata or actor_attribution can never overwrite/hide server-verified identity.
+        verified_actor: this.buildVerifiedActorMetadata(),
+      };
 
       this.db.run(
         `INSERT INTO receipts (
@@ -303,7 +405,7 @@ export class PcmService {
           JSON.stringify(mutationOut.evidenceRefs ?? []),
           JSON.stringify(mutationOut.artifactRefs ?? []),
           mutationOut.stateVersions ? JSON.stringify(mutationOut.stateVersions) : null,
-          safeMetadata ? JSON.stringify(safeMetadata) : null,
+          JSON.stringify(mergedMetadata),
         ]
       );
 
@@ -521,6 +623,8 @@ export class PcmService {
           summary: `Updated user profile (${touchedFields.join(', ')}) to v${next.version}`,
           stateVersions: { profile: next.version },
           metadata: { updated_fields: touchedFields },
+          changedFields: touchedFields,
+          changeSummary: `Updated profile fields: ${touchedFields.join(', ')}`,
         };
       },
     });
@@ -571,7 +675,7 @@ export class PcmService {
         ? assertEnum(input.privacy_classification, PRIVACY_CLASSIFICATIONS, 'privacy_classification')
         : 'internal';
     const expiresAt = assertOptionalString(input.expires_at, 'expires_at', 64);
-    const provenance = this.validateProvenance(input.provenance);
+    const provenance = this.applyCreateProvenance(input.provenance);
 
     return this.executeWriteWithReceipt({
       operation: 'memory_create',
@@ -628,7 +732,7 @@ export class PcmService {
             record.expires_at,
             record.status,
             record.version,
-            record.provenance ? JSON.stringify(record.provenance) : null,
+            JSON.stringify(record.provenance),
             record.created_at,
             record.updated_at,
           ]
@@ -649,6 +753,7 @@ export class PcmService {
             content_length: record.content.length,
             tags_count: record.tags.length,
           },
+          changedFields: ['content', 'type', 'scope', ...(projectId ? ['project_id'] : []), ...(taskId ? ['task_id'] : []), ...(tags.length > 0 ? ['tags'] : [])],
         };
       },
     });
@@ -767,15 +872,21 @@ export class PcmService {
             input.source_type !== undefined ? assertOptionalString(input.source_type, 'source_type', MAX_SHORT_TEXT_LENGTH) : current.source_type,
           source_ref:
             input.source_ref !== undefined ? assertOptionalString(input.source_ref, 'source_ref', MAX_SHORT_TEXT_LENGTH) : current.source_ref,
+          provenance: this.applyUpdateProvenance(current.provenance, input.provenance),
           version: current.version + 1,
           updated_at: now,
         };
+        const changedFields = computeChangedFields(
+          current as unknown as Record<string, unknown>,
+          updated as unknown as Record<string, unknown>,
+          ['content', 'type', 'tags', 'confidence', 'status', 'privacy_classification', 'expires_at', 'source_type', 'source_ref']
+        );
 
         const res = this.db.run(
           `UPDATE memories
            SET content = ?, type = ?, tags_json = ?, confidence = ?, status = ?,
                privacy_classification = ?, expires_at = ?, source_type = ?, source_ref = ?,
-               version = ?, updated_at = ?
+               provenance_json = ?, version = ?, updated_at = ?
            WHERE id = ? AND namespace_id = ? AND version = ?`,
           [
             updated.content,
@@ -787,6 +898,7 @@ export class PcmService {
             updated.expires_at,
             updated.source_type,
             updated.source_ref,
+            JSON.stringify(updated.provenance),
             updated.version,
             updated.updated_at,
             id,
@@ -810,6 +922,11 @@ export class PcmService {
             status: updated.status,
             content_length: updated.content.length,
           },
+          changedFields,
+          changeSummary:
+            changedFields.length > 0
+              ? `Updated fields: ${changedFields.join(', ')}${current.status !== updated.status ? ` (status ${current.status}->${updated.status})` : ''}`
+              : 'No content field changes (version bumped)',
         };
       },
     });
@@ -925,7 +1042,7 @@ export class PcmService {
     const objectives = assertStringArray(input.objectives, 'objectives');
     const constraints = assertStringArray(input.constraints, 'constraints');
     const status = input.status !== undefined ? assertEnum(input.status, PROJECT_STATUS_VALUES, 'status') : 'active';
-    const provenance = this.validateProvenance(input.provenance);
+    const provenance = this.applyCreateProvenance(input.provenance);
 
     return this.executeWriteWithReceipt({
       operation: 'project_create',
@@ -963,7 +1080,7 @@ export class PcmService {
             JSON.stringify(record.constraints),
             record.status,
             record.version,
-            record.provenance ? JSON.stringify(record.provenance) : null,
+            JSON.stringify(record.provenance),
             record.created_at,
             record.updated_at,
           ]
@@ -974,6 +1091,8 @@ export class PcmService {
           projectId: record.id,
           summary: `Created project "${record.name}" (${record.id}) v1`,
           stateVersions: { [`project:${record.id}`]: record.version },
+          changedFields: ['name', 'status', ...(description ? ['description'] : []), ...(objectives.length > 0 ? ['objectives'] : []), ...(constraints.length > 0 ? ['constraints'] : [])],
+          changeSummary: `Created project "${record.name}"`,
         };
       },
     });
@@ -1057,10 +1176,15 @@ export class PcmService {
           objectives: input.objectives !== undefined ? assertStringArray(input.objectives, 'objectives') : current.objectives,
           constraints: input.constraints !== undefined ? assertStringArray(input.constraints, 'constraints') : current.constraints,
           status: input.status !== undefined ? assertEnum(input.status, PROJECT_STATUS_VALUES, 'status') : current.status,
-          provenance: input.provenance !== undefined ? this.validateProvenance(input.provenance) : current.provenance,
+          provenance: this.applyUpdateProvenance(current.provenance, input.provenance),
           version: current.version + 1,
           updated_at: now,
         };
+        const changedFields = computeChangedFields(
+          current as unknown as Record<string, unknown>,
+          updated as unknown as Record<string, unknown>,
+          ['name', 'description', 'objectives', 'constraints', 'status']
+        );
         const res = this.db.run(
           `UPDATE projects
            SET name = ?, description = ?, objectives_json = ?, constraints_json = ?,
@@ -1072,7 +1196,7 @@ export class PcmService {
             JSON.stringify(updated.objectives),
             JSON.stringify(updated.constraints),
             updated.status,
-            updated.provenance ? JSON.stringify(updated.provenance) : null,
+            JSON.stringify(updated.provenance),
             updated.version,
             updated.updated_at,
             id,
@@ -1088,6 +1212,11 @@ export class PcmService {
           projectId: updated.id,
           summary: `Updated project "${updated.name}" (${updated.id}) to v${updated.version}`,
           stateVersions: { [`project:${updated.id}`]: updated.version },
+          changedFields,
+          changeSummary:
+            changedFields.length > 0
+              ? `Updated project fields: ${changedFields.join(', ')}${current.status !== updated.status ? ` (status ${current.status}->${updated.status})` : ''}`
+              : 'No project field changes (version bumped)',
         };
       },
     });
@@ -1211,7 +1340,7 @@ export class PcmService {
     const blockers = this.normalizeBlockers(input.blockers);
     const verificationStatus =
       input.verification_status !== undefined ? assertEnum(input.verification_status, TASK_VERIFICATION_VALUES, 'verification_status') : 'not_started';
-    const provenance = this.validateProvenance(input.provenance);
+    const provenance = this.applyCreateProvenance(input.provenance);
 
     if (status === 'completed') {
       validateTaskStatusTransition('active', 'completed', verificationStatus, acceptanceCriteria, blockers);
@@ -1276,7 +1405,7 @@ export class PcmService {
             JSON.stringify(record.blockers),
             record.verification_status,
             record.version,
-            record.provenance ? JSON.stringify(record.provenance) : null,
+            JSON.stringify(record.provenance),
             record.created_at,
             record.updated_at,
           ]
@@ -1288,6 +1417,8 @@ export class PcmService {
           projectId: record.project_id,
           summary: `Created task "${record.title}" (${record.id}) v1 [status=${record.status}]`,
           stateVersions: { [`task:${record.id}`]: record.version },
+          changedFields: ['title', 'confirmed_specification', 'status', 'priority', ...(record.project_id ? ['project_id'] : []), ...(constraints.length > 0 ? ['constraints'] : []), ...(assumptions.length > 0 ? ['assumptions'] : [])],
+          changeSummary: `Created task "${record.title}" [status=${record.status}]`,
         };
       },
     });
@@ -1444,10 +1575,31 @@ export class PcmService {
           open_questions: nextOpenQuestions,
           blockers: nextBlockers,
           verification_status: nextVerificationStatus,
-          provenance: input.provenance !== undefined ? this.validateProvenance(input.provenance) : current.provenance,
+          provenance: this.applyUpdateProvenance(current.provenance, input.provenance),
           version: current.version + 1,
           updated_at: now,
         };
+        const changedFields = computeChangedFields(
+          current as unknown as Record<string, unknown>,
+          updated as unknown as Record<string, unknown>,
+          [
+            'project_id',
+            'title',
+            'initial_request_summary',
+            'confirmed_specification',
+            'constraints',
+            'assumptions',
+            'acceptance_criteria',
+            'status',
+            'priority',
+            'current_stage',
+            'assignments',
+            'dependency_refs',
+            'open_questions',
+            'blockers',
+            'verification_status',
+          ]
+        );
 
         const res = this.db.run(
           `UPDATE tasks
@@ -1473,7 +1625,7 @@ export class PcmService {
             JSON.stringify(updated.open_questions),
             JSON.stringify(updated.blockers),
             updated.verification_status,
-            updated.provenance ? JSON.stringify(updated.provenance) : null,
+            JSON.stringify(updated.provenance),
             updated.version,
             updated.updated_at,
             id,
@@ -1490,6 +1642,11 @@ export class PcmService {
           projectId: updated.project_id,
           summary: `Updated task "${updated.title}" (${updated.id}) v${current.version}->v${updated.version} [${current.status}->${updated.status}]`,
           stateVersions: { [`task:${updated.id}`]: updated.version },
+          changedFields,
+          changeSummary:
+            changedFields.length > 0
+              ? `Updated task fields: ${changedFields.join(', ')}${current.status !== updated.status ? ` (status ${current.status}->${updated.status})` : ''}`
+              : 'No task field changes (version bumped)',
         };
       },
     });
@@ -1976,7 +2133,7 @@ export class PcmService {
     const idempotencyKey = assertOptionalString(input.idempotency_key, 'idempotency_key', MAX_SHORT_TEXT_LENGTH);
     const eventType = assertNonEmptyString(input.event_type, 'event_type', 128);
     const operation = assertNonEmptyString(input.operation, 'operation', 128);
-    const actorAttribution = assertOptionalString(input.actor_attribution, 'actor_attribution', MAX_SHORT_TEXT_LENGTH);
+    const actorAttribution = this.resolveActorAttribution(input);
     const outcome = assertEnum(input.outcome, RECEIPT_OUTCOME_VALUES, 'outcome');
     const summary = assertNonEmptyString(input.summary, 'summary', MAX_TEXT_LENGTH);
     const evidenceRefs = assertStringArray(input.evidence_refs, 'evidence_refs');
@@ -1993,8 +2150,12 @@ export class PcmService {
         stateVersions[k] = v;
       }
     }
-    const metadata =
-      input.metadata !== undefined && input.metadata !== null ? redactSecrets(assertObject(input.metadata, 'metadata')) : null;
+    const rawMeta =
+      input.metadata !== undefined && input.metadata !== null ? redactSecrets(assertObject(input.metadata, 'metadata')) : {};
+    const metadata: Record<string, unknown> = {
+      ...rawMeta,
+      verified_actor: this.buildVerifiedActorMetadata(),
+    };
     const payloadHash = idempotencyKey ? computePayloadHash('receipt_append', input) : null;
 
     return this.db.transaction(() => {

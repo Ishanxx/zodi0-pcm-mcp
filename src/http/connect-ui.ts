@@ -691,7 +691,7 @@ export function renderConnectPortalHtml(config: PcmConfig): string {
       <span>Add a custom connector with the URL, then sign in when asked.</span>
     </div>
     <div class="client">
-      <strong>Google Gemini</strong>
+      <strong>Google Gemini &amp; Antigravity</strong>
       <span>Connect as a custom MCP server with the URL above, then sign in when asked.</span>
     </div>
     <div class="client">

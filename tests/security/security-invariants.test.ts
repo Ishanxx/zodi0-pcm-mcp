@@ -103,6 +103,8 @@ test('OAuth redirect URI validator rejects non-HTTPS non-loopback, fragments, an
   assert.equal(validateRedirectUri('https://chatgpt.com/connector_platform_oauth_redirect').isRecognized, true);
   assert.equal(validateRedirectUri('https://grok.com/callback').isRecognized, true);
   assert.equal(validateRedirectUri('https://gemini.google.com/callback').isRecognized, true);
+  assert.equal(validateRedirectUri('https://antigravity.google/callback').isRecognized, true);
+  assert.equal(validateRedirectUri('https://antigravity.google.com/callback').isRecognized, true);
   assert.equal(validateRedirectUri('http://127.0.0.1:43210/callback').isRecognized, true);
   assert.equal(validateRedirectUri('https://evil-custom-app.example/cb').isRecognized, false);
   expectErrorCode(() => validateRedirectUri('http://evil.example/cb'), 'INVALID_INPUT');

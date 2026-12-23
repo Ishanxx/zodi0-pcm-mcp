@@ -416,6 +416,102 @@ test('pcm_project_create + pcm_task_update assigns, reassigns, unassigns, and re
   }
 });
 
+test('Automatic attribution, spoof-proof verified_actor, receipt changed_fields/change_summary, and provenance created_by/last_updated_by', async () => {
+  const env = createIsolatedTestEnv('unit_attribution');
+  const { PcmService } = await import('../../src/services/pcm-service.js');
+  try {
+    const svcA = new PcmService(env.db, env.config, env.service.logger, {
+      namespace: 'unit_attribution',
+      exposeHostPaths: false,
+      actorIdentity: {
+        display: 'Claude Desktop',
+        auth_method: 'oauth',
+        session_client_name: 'Claude Desktop',
+        client_name: 'Claude',
+        client_id: 'cid_claude_1',
+      },
+    });
+    const svcB = new PcmService(env.db, env.config, env.service.logger, {
+      namespace: 'unit_attribution',
+      exposeHostPaths: false,
+      actorIdentity: {
+        display: 'Cursor Key',
+        auth_method: 'api_key',
+        api_key_label: 'Cursor Key',
+        credential_id: 'key_123',
+      },
+    });
+
+    const projCreate = svcA.projectCreate({ name: 'Attr Project' });
+    assert.equal(projCreate.receipt.actor_attribution, 'Claude Desktop');
+    assert.equal((projCreate.receipt.metadata as any).verified_actor.client_id, 'cid_claude_1');
+    assert.equal(projCreate.entity.provenance?.created_by, 'Claude Desktop');
+    assert.equal(projCreate.entity.provenance?.last_updated_by, 'Claude Desktop');
+
+    // Spoofed actor_attribution must NOT overwrite metadata.verified_actor
+    const projUpd = svcB.projectUpdate({
+      id: projCreate.entity.id,
+      expected_version: 1,
+      description: 'Updated desc',
+      actor_attribution: 'FakeSpoofedModel',
+      change_summary: 'Added concise project description',
+    });
+    assert.equal(projUpd.receipt.actor_attribution, 'FakeSpoofedModel');
+    assert.equal((projUpd.receipt.metadata as any).verified_actor.api_key_label, 'Cursor Key');
+    assert.equal((projUpd.receipt.metadata as any).verified_actor.display, 'Cursor Key');
+    assert.deepEqual((projUpd.receipt.metadata as any).changed_fields, ['description']);
+    assert.equal((projUpd.receipt.metadata as any).change_summary, 'Added concise project description');
+    assert.equal(projUpd.entity.provenance?.created_by, 'Claude Desktop');
+    assert.equal(projUpd.entity.provenance?.last_updated_by, 'Cursor Key');
+
+    const taskCreate = svcA.taskCreate({
+      project_id: projCreate.entity.id,
+      title: 'Attr Task',
+      confirmed_specification: 'Check attribution',
+    });
+    assert.equal(taskCreate.entity.provenance?.created_by, 'Claude Desktop');
+    const taskUpd = svcB.taskUpdate({
+      id: taskCreate.entity.id,
+      expected_version: 1,
+      status: 'active',
+    });
+    assert.equal(taskUpd.receipt.actor_attribution, 'Cursor Key');
+    assert.deepEqual((taskUpd.receipt.metadata as any).changed_fields, ['status']);
+    assert.equal(taskUpd.entity.provenance?.created_by, 'Claude Desktop');
+    assert.equal(taskUpd.entity.provenance?.last_updated_by, 'Cursor Key');
+
+    const memCreate = svcA.memoryCreate({
+      content: 'Fact about attribution',
+      type: 'confirmed_fact',
+      scope: 'project',
+      project_id: projCreate.entity.id,
+    });
+    assert.equal(memCreate.entity.provenance?.created_by, 'Claude Desktop');
+    const memUpd = svcB.memoryUpdate({
+      id: memCreate.entity.id,
+      expected_version: 1,
+      tags: ['verified'],
+    });
+    assert.equal(memUpd.entity.provenance?.created_by, 'Claude Desktop');
+    assert.equal(memUpd.entity.provenance?.last_updated_by, 'Cursor Key');
+    assert.deepEqual((memUpd.receipt.metadata as any).changed_fields, ['tags']);
+
+    // Direct receipt_append cannot spoof metadata.verified_actor
+    const directRcpt = svcB.receiptAppend({
+      event_type: 'custom.note',
+      operation: 'custom_note',
+      outcome: 'success',
+      summary: 'Direct note',
+      metadata: { verified_actor: { display: 'EVIL_FAKE' }, extra: 1 },
+    });
+    assert.equal(directRcpt.actor_attribution, 'Cursor Key');
+    assert.equal((directRcpt.metadata as any).verified_actor.display, 'Cursor Key');
+    assert.equal((directRcpt.metadata as any).extra, 1);
+  } finally {
+    env.cleanup();
+  }
+});
+
 test('State survives full DB close and reopen (simulated container restart)', () => {
   const env = createIsolatedTestEnv('unit_restart');
   const dbPath = env.config.dbPath;

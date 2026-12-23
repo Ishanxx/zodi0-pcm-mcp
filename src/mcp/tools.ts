@@ -48,7 +48,8 @@ export interface McpToolDefinition {
 const WRITE_METADATA_PROPS = {
   idempotency_key: { type: 'string', description: 'Optional idempotency key for safe retries.' },
   correlation_id: { type: 'string', description: 'Optional receipt correlation ID.' },
-  actor_attribution: { type: 'string', description: 'Optional actor label (not auth).' },
+  actor_attribution: { type: 'string', description: 'Optional actor label (server auto-fills and always records verified_actor separately).' },
+  change_summary: { type: 'string', description: 'Optional compact summary of what changed for receipt diffs.' },
 };
 
 const PAGINATION_PROPS = {

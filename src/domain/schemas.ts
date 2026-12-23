@@ -107,6 +107,8 @@ export interface ProvenanceInfo {
   actor?: string;
   recorded_reason?: string;
   external_ref?: string;
+  created_by?: string;
+  last_updated_by?: string;
 }
 
 export interface UserProfile {

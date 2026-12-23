@@ -125,6 +125,8 @@ export function loadConfig(overrides?: Partial<PcmConfig> & { env?: NodeJS.Proce
     'https://grok.com',
     'https://x.ai',
     'https://gemini.google.com',
+    'https://antigravity.google',
+    'https://antigravity.google.com',
   ];
   const envAllowedOrigins = parseCsvList(env.PCM_ALLOWED_ORIGINS);
   const allowedOrigins =
