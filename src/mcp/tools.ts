@@ -58,11 +58,11 @@ const PAGINATION_PROPS = {
 };
 
 /**
- * 30 concise, pcm_* namespaced tools (duplicate pcm_knowledge_navigation_get_update removed).
+ * 32 concise, pcm_* namespaced tools (duplicate pcm_knowledge_navigation_get_update removed).
  * Tiers:
  * - core (8 tools): daily context/task/memory essentials
- * - standard (12 tools): core + pcm_project_create + pcm_memory_update/archive/forget
- * - full (30 tools): all tools
+ * - standard (14 tools): core + pcm_project_create/merge/batch_update + pcm_memory_update/archive/forget
+ * - full (32 tools): all tools
  */
 export const PCM_TOOLS: McpToolDefinition[] = [
   // 1. Health
@@ -76,10 +76,10 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     handler: (service, args) => service.health(args),
   },
 
-  // 2. Bounded Context Bundle
+  // 2. Bounded Context Bundle / Full Project Audit
   {
     name: 'pcm_context_bundle_get',
-    description: 'Resume a task or project with a bounded bundle of spec, status, blockers, decisions, memories, artifacts, and receipts.',
+    description: 'Resume a task or project with bounded context, or set include_all_project_entities=true for full project audit with exact versions and truncation flags.',
     readOnlyHint: true,
     requiredScope: 'pcm:read',
     minProfile: 'core',
@@ -88,6 +88,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
       properties: {
         task_id: { type: 'string' },
         project_id: { type: 'string' },
+        include_all_project_entities: { type: 'boolean', default: false },
         max_decisions: { type: 'integer', minimum: 1, maximum: 25, default: 5 },
         max_artifacts: { type: 'integer', minimum: 1, maximum: 25, default: 10 },
         max_routes: { type: 'integer', minimum: 1, maximum: 25, default: 5 },
@@ -148,7 +149,11 @@ export const PCM_TOOLS: McpToolDefinition[] = [
         id: { type: 'string' },
         content: { type: 'string' },
         type: { type: 'string', enum: [...MEMORY_TYPES] },
-        scope: { type: 'string', enum: [...MEMORY_SCOPES] },
+        scope: {
+          type: 'string',
+          enum: [...MEMORY_SCOPES],
+          description: 'Optional; defaults to task if task_id is set, project if project_id is set, else user. scope="user" is strictly global.',
+        },
         project_id: { type: 'string' },
         task_id: { type: 'string' },
         tags: { type: 'array', items: { type: 'string' } },
@@ -160,7 +165,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
         provenance: { type: 'object' },
         ...WRITE_METADATA_PROPS,
       },
-      required: ['content', 'type', 'scope'],
+      required: ['content', 'type'],
       additionalProperties: false,
     },
     handler: (service, args) => service.memoryCreate(args),
@@ -333,6 +338,51 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     },
     handler: (service, args) => service.projectUpdate(args),
   },
+  {
+    name: 'pcm_project_merge',
+    description: 'Transactionally merge source project into target project, re-parenting all linked records and archiving the source with lineage metadata.',
+    readOnlyHint: false,
+    requiredScope: 'pcm:write',
+    minProfile: 'standard',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        source_project_id: { type: 'string' },
+        target_project_id: { type: 'string' },
+        expected_source_version: { type: 'integer', minimum: 1 },
+        expected_target_version: { type: 'integer', minimum: 1 },
+        merge_objectives: { type: 'boolean', default: true },
+        merge_constraints: { type: 'boolean', default: true },
+        ...WRITE_METADATA_PROPS,
+      },
+      required: ['source_project_id', 'target_project_id', 'expected_source_version', 'expected_target_version'],
+      additionalProperties: false,
+    },
+    handler: (service, args) => service.projectMerge(args),
+  },
+  {
+    name: 'pcm_project_batch_update',
+    description: 'Two-phase project-wide update. mode="plan" validates diffs and returns a short-lived approval_token; mode="apply" commits atomically with full rollback on drift.',
+    readOnlyHint: false,
+    requiredScope: 'pcm:write',
+    minProfile: 'standard',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        mode: { type: 'string', enum: ['plan', 'apply'] },
+        project_id: { type: 'string' },
+        approval_token: { type: 'string', description: 'Required when mode="apply"; returned by mode="plan".' },
+        plan_ttl_seconds: { type: 'integer', minimum: 60, maximum: 3600, default: 900 },
+        project_update: { type: 'object', description: 'Optional project patch requiring expected_version.' },
+        task_updates: { type: 'array', items: { type: 'object' }, description: 'Optional task patches within project_id, each requiring id and expected_version.' },
+        memory_updates: { type: 'array', items: { type: 'object' }, description: 'Optional project/task-scoped memory patches, each requiring id and expected_version.' },
+        ...WRITE_METADATA_PROPS,
+      },
+      required: ['mode', 'project_id'],
+      additionalProperties: false,
+    },
+    handler: (service, args) => service.projectBatchUpdate(args),
+  },
 
   // 6. Tasks (Task Maxer)
   {
@@ -448,6 +498,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
       properties: {
         id: { type: 'string' },
         task_id: { type: 'string' },
+        project_id: { type: 'string', description: 'Optional; inherited from task_id if omitted. Must match task project_id when both are set.' },
         state_version_observed: { type: 'integer', minimum: 1 },
         objective: { type: 'string' },
         options: {
@@ -598,6 +649,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
       properties: {
         id: { type: 'string' },
         task_id: { type: 'string' },
+        project_id: { type: 'string', description: 'Optional; inherited from task_id if omitted. Must match task project_id when both are set.' },
         route_summary: { type: 'string' },
         status: { type: 'string', enum: [...RUNTIME_ROUTE_STATUS_VALUES] },
         assessment_confidence: { type: 'number', minimum: 0, maximum: 1 },
@@ -643,6 +695,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
       type: 'object',
       properties: {
         id: { type: 'string' },
+        project_id: { type: 'string', description: 'Optional project association for project-scoped isolation and merge lineage.' },
         machine_or_runtime_id: { type: 'string' },
         kind: { type: 'string', enum: [...CAPABILITY_OBSERVATION_KINDS] },
         backend: { type: 'string' },
@@ -667,6 +720,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     inputSchema: {
       type: 'object',
       properties: {
+        project_id: { type: 'string' },
         machine_or_runtime_id: { type: 'string' },
         kind: { type: 'string', enum: [...CAPABILITY_OBSERVATION_KINDS] },
         backend: { type: 'string' },

@@ -485,6 +485,51 @@ export const MIGRATIONS: MigrationDefinition[] = [
       CREATE INDEX IF NOT EXISTS idx_mcp_sessions_cred ON mcp_sessions(credential_id, auth_method);
     `,
   },
+  {
+    version: 4,
+    name: '004_project_line_isolation_and_merge',
+    sql: `
+      -- Project merge lineage (archive source without hard deletion)
+      ALTER TABLE projects ADD COLUMN merged_into_project_id TEXT;
+      CREATE INDEX IF NOT EXISTS idx_projects_ns_merged_into ON projects(namespace_id, merged_into_project_id);
+
+      -- Project-line attribution on decisions, runtime_routes, and capability_observations (legacy NULL rows stay readable)
+      ALTER TABLE decisions ADD COLUMN project_id TEXT;
+      UPDATE decisions
+      SET project_id = (
+        SELECT t.project_id FROM tasks t
+        WHERE t.id = decisions.task_id AND t.namespace_id = decisions.namespace_id
+      )
+      WHERE project_id IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_decisions_ns_project ON decisions(namespace_id, project_id, created_at DESC);
+
+      ALTER TABLE runtime_routes ADD COLUMN project_id TEXT;
+      UPDATE runtime_routes
+      SET project_id = (
+        SELECT t.project_id FROM tasks t
+        WHERE t.id = runtime_routes.task_id AND t.namespace_id = runtime_routes.namespace_id
+      )
+      WHERE project_id IS NULL;
+      CREATE INDEX IF NOT EXISTS idx_routes_ns_project ON runtime_routes(namespace_id, project_id, created_at DESC);
+
+      ALTER TABLE capability_observations ADD COLUMN project_id TEXT;
+      CREATE INDEX IF NOT EXISTS idx_cap_obs_ns_project ON capability_observations(namespace_id, project_id, measured_at DESC);
+
+      -- Durable short-lived approval tokens for two-phase pcm_project_batch_update (survives Railway sleep/wake)
+      CREATE TABLE IF NOT EXISTS batch_update_plans (
+        token_hash TEXT PRIMARY KEY,
+        namespace_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        plan_hash TEXT NOT NULL,
+        expected_versions_json TEXT NOT NULL,
+        operations_json TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        consumed_at TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_batch_plans_ns_expires ON batch_update_plans(namespace_id, expires_at);
+    `,
+  },
 ];
 
 export function computeMigrationChecksum(sql: string): string {

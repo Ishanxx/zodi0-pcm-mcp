@@ -68,8 +68,8 @@ test('Full HTTP + OAuth 2.1 (offline_access) + API key + Railway sleep/wake Mcp-
     assert.ok(portalHtml.includes('Connected now'));
     assert.ok(portalHtml.includes('Need a key instead?'));
     assert.ok(portalHtml.includes('Core · 8 tools'));
-    assert.ok(portalHtml.includes('Standard · 12 tools'));
-    assert.ok(portalHtml.includes('Full · 30 tools'));
+    assert.ok(portalHtml.includes('Standard · 14 tools'));
+    assert.ok(portalHtml.includes('Full · 32 tools'));
     assert.ok(portalHtml.includes('?profile=core'));
     assert.ok(portalHtml.includes('?profile=standard'));
     assert.ok(portalHtml.includes('?profile=full'));
@@ -224,7 +224,11 @@ test('Full HTTP + OAuth 2.1 (offline_access) + API key + Railway sleep/wake Mcp-
       persistedSessionId
     );
     assert.equal(taskRes.status, 200);
-    const taskId = JSON.parse(taskRes.json.result.content[0].text).data.entity.id;
+    const taskPayload = JSON.parse(taskRes.json.result.content[0].text).data;
+    assert.equal(taskPayload.auto_created_project, true);
+    assert.ok(taskPayload.project_id);
+    assert.notEqual(taskPayload.project_id, projId);
+    const taskId = taskPayload.entity.id;
 
     const assignRes = await postRpc(
       `${started.url}/api/mcp`,
@@ -268,7 +272,7 @@ test('Full HTTP + OAuth 2.1 (offline_access) + API key + Railway sleep/wake Mcp-
     started = await runtime.listen();
 
     // Reuse the EXACT same Mcp-Session-Id from before restart WITHOUT re-initializing!
-    // Without ?profile=, it must retain its persisted 'standard' profile (12 tools).
+    // Without ?profile=, it must retain its persisted 'standard' profile (14 tools).
     const afterWakeList = await postRpc(
       `${started.url}/api/mcp`,
       { jsonrpc: '2.0', id: 60, method: 'tools/list', params: {} },
@@ -276,7 +280,7 @@ test('Full HTTP + OAuth 2.1 (offline_access) + API key + Railway sleep/wake Mcp-
       persistedSessionId
     );
     assert.equal(afterWakeList.status, 200);
-    assert.equal(afterWakeList.json.result.tools.length, 12, 'Persisted standard profile must survive restart');
+    assert.equal(afterWakeList.json.result.tools.length, 14, 'Persisted standard profile must survive restart');
 
     // Override per-request to ?profile=full to fetch project
     const afterWake = await postRpc(
@@ -297,6 +301,88 @@ test('Full HTTP + OAuth 2.1 (offline_access) + API key + Railway sleep/wake Mcp-
     assert.equal(resumedData.data.name, 'Sleep Survival Project');
     assert.deepEqual(resumedData.data.task_ids, [taskId]);
 
+    // 9b. Smoke-test pcm_project_merge and two-phase pcm_project_batch_update over HTTP (standard profile)
+    const mergeSrcRes = await postRpc(
+      `${started.url}/api/mcp`,
+      {
+        jsonrpc: '2.0',
+        id: 61,
+        method: 'tools/call',
+        params: { name: 'pcm_project_create', arguments: { name: 'HTTP Merge Source', objectives: ['obj-merge'] } },
+      },
+      tokens.access_token,
+      persistedSessionId
+    );
+    const mergeSrcId = JSON.parse(mergeSrcRes.json.result.content[0].text).data.entity.id;
+    const mergeRes = await postRpc(
+      `${started.url}/api/mcp`,
+      {
+        jsonrpc: '2.0',
+        id: 62,
+        method: 'tools/call',
+        params: {
+          name: 'pcm_project_merge',
+          arguments: {
+            source_project_id: mergeSrcId,
+            target_project_id: projId,
+            expected_source_version: 1,
+            expected_target_version: 1,
+          },
+        },
+      },
+      tokens.access_token,
+      persistedSessionId
+    );
+    const mergeData = JSON.parse(mergeRes.json.result.content[0].text);
+    assert.equal(mergeData.ok, true);
+    assert.equal(mergeData.data.entity.source_project.merged_into_project_id, projId);
+
+    const planRes = await postRpc(
+      `${started.url}/api/mcp`,
+      {
+        jsonrpc: '2.0',
+        id: 63,
+        method: 'tools/call',
+        params: {
+          name: 'pcm_project_batch_update',
+          arguments: {
+            mode: 'plan',
+            project_id: projId,
+            project_update: { expected_version: 2, description: 'Batch updated via HTTP' },
+            task_updates: [{ id: taskId, expected_version: 3, priority: 'high' }],
+          },
+        },
+      },
+      tokens.access_token,
+      persistedSessionId
+    );
+    const planData = JSON.parse(planRes.json.result.content[0].text);
+    assert.equal(planData.ok, true);
+    assert.equal(planData.data.can_apply, true);
+    assert.ok(planData.data.approval_token);
+
+    const applyRes = await postRpc(
+      `${started.url}/api/mcp`,
+      {
+        jsonrpc: '2.0',
+        id: 64,
+        method: 'tools/call',
+        params: {
+          name: 'pcm_project_batch_update',
+          arguments: {
+            mode: 'apply',
+            project_id: projId,
+            approval_token: planData.data.approval_token,
+          },
+        },
+      },
+      tokens.access_token,
+      persistedSessionId
+    );
+    const applyData = JSON.parse(applyRes.json.result.content[0].text);
+    assert.equal(applyData.ok, true);
+    assert.equal(applyData.data.updated_entities.length, 2);
+
     // 10. Core/Standard/Full query overrides; API key fallback works
     const coreList = await postRpc(
       `${started.url}/api/mcp?profile=core`,
@@ -312,14 +398,14 @@ test('Full HTTP + OAuth 2.1 (offline_access) + API key + Railway sleep/wake Mcp-
       bootstrapApiKey
     );
     assert.equal(standardList.status, 200);
-    assert.equal(standardList.json.result.tools.length, 12);
+    assert.equal(standardList.json.result.tools.length, 14);
 
     const fullList = await postRpc(
       `${started.url}/api/mcp?profile=full`,
       { jsonrpc: '2.0', id: 8, method: 'tools/list', params: {} },
       bootstrapApiKey
     );
-    assert.equal(fullList.json.result.tools.length, 30);
+    assert.equal(fullList.json.result.tools.length, 32);
 
     // 11. Admin session listing & revocation immediately invalidates OAuth token AND MCP session
     const sessionsRes = await fetch(`${started.url}/api/admin/sessions`, {
@@ -380,19 +466,19 @@ test('PCM_EXTRA_TOOLS and PCM_DISABLED_TOOLS apply over HTTP and reflect accurat
     assert.ok(coreNames.includes('pcm_project_create'));
     assert.ok(!coreNames.includes('pcm_memory_update'));
 
-    // standard (12) - pcm_memory_update - pcm_memory_forget = 10
+    // standard (14) - pcm_memory_update - pcm_memory_forget = 12
     const stdRes = await postRpc(
       `${started.url}/api/mcp?profile=standard`,
       { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
       apiKey
     );
-    assert.equal(stdRes.json.result.tools.length, 10);
+    assert.equal(stdRes.json.result.tools.length, 12);
 
-    // /connect pills show live overridden counts (9, 10, 28)
+    // /connect pills show live overridden counts (9, 12, 30)
     const html = await (await fetch(`${started.url}/connect`)).text();
     assert.ok(html.includes('Core · 9 tools'));
-    assert.ok(html.includes('Standard · 10 tools'));
-    assert.ok(html.includes('Full · 28 tools'));
+    assert.ok(html.includes('Standard · 12 tools'));
+    assert.ok(html.includes('Full · 30 tools'));
   } finally {
     await runtime.close();
     fs.rmSync(tempRoot, { recursive: true, force: true });

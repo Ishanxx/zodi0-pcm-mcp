@@ -14,7 +14,7 @@ function parseToolResult(result: unknown): { ok: boolean; tool?: string; data?: 
   return JSON.parse(r.content[0].text);
 }
 
-test('MCP stdio client handshakes, exposes 30 tools, persists across restart, and keeps stdout JSON-RPC only', async () => {
+test('MCP stdio client handshakes, exposes 32 tools, persists across restart, and keeps stdout JSON-RPC only', async () => {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pcm-mcp-stdio-'));
   const serverEntry = path.resolve(process.cwd(), 'dist/index.js');
   const envVars: Record<string, string> = {
@@ -35,13 +35,13 @@ test('MCP stdio client handshakes, exposes 30 tools, persists across restart, an
     await c1.connect(t1);
 
     const tools = await c1.listTools();
-    assert.equal(tools.tools.length, 30);
+    assert.equal(tools.tools.length, 32);
     assert.ok(!tools.tools.some((t) => t.name === 'pcm_knowledge_navigation_get_update'));
 
     const health = parseToolResult(await c1.callTool({ name: 'pcm_health', arguments: {} }));
     assert.equal(health.ok, true);
     assert.equal(health.data.namespace, 'prod_zyro_ns');
-    assert.equal(health.data.schema.current_version, 3);
+    assert.equal(health.data.schema.current_version, 4);
 
     const proj = parseToolResult(await c1.callTool({ name: 'pcm_project_create', arguments: SYNTHETIC_FIXTURES.projectAlpha }));
     assert.equal(proj.ok, true);

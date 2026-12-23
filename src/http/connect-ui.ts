@@ -14,7 +14,7 @@ export const CONNECT_PORTAL_JS = String.raw`(function () {
   };
   var PROFILE_SUMMARIES = {
     core: 'Core: health, context bundle, project list, task list/create/update, memory create/search.',
-    standard: 'Standard: Core + project create + memory update/archive/forget.',
+    standard: 'Standard: Core + project create/merge/batch update + memory update/archive/forget.',
     full: 'Full: all PCM tools including decisions, artifacts, receipts, routes, capabilities, knowledge nav, and snapshot export.',
   };
 
@@ -526,7 +526,7 @@ export function renderConnectPortalHtml(config: PcmConfig): string {
     defaultProfile === 'core'
       ? 'Core: health, context bundle, project list, task list/create/update, memory create/search.'
       : defaultProfile === 'standard'
-        ? 'Standard: Core + project create + memory update/archive/forget.'
+        ? 'Standard: Core + project create/merge/batch update + memory update/archive/forget.'
         : 'Full: all PCM tools including decisions, artifacts, receipts, routes, capabilities, knowledge nav, and snapshot export.';
 
   const overridesNoteParts: string[] = [];
