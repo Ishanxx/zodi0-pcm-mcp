@@ -44,6 +44,9 @@ jobs:
       - name: Production build
         run: npm run build
 
+      - name: Cloudflare Worker bundle build
+        run: npm run build:cloudflare
+
       - name: Run unit, integration (stdio + HTTP + OAuth + sleep/wake), and security tests
         run: npm test
 

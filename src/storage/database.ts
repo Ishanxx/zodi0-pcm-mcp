@@ -55,6 +55,17 @@ export class SqliteDatabase {
     if (this.inTransaction) {
       return fn();
     }
+    if (typeof this.driver.runInTransaction === 'function') {
+      this.inTransaction = true;
+      try {
+        const result = this.driver.runInTransaction(fn);
+        this.inTransaction = false;
+        return result;
+      } catch (err) {
+        this.inTransaction = false;
+        throw normalizeError(err);
+      }
+    }
     this.exec('BEGIN IMMEDIATE TRANSACTION;');
     this.inTransaction = true;
     try {

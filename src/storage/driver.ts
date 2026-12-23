@@ -21,5 +21,6 @@ export interface DatabaseDriver {
   get<T = Record<string, unknown>>(sql: string, params?: unknown[]): T | undefined;
   backupToFile(destPath: string): Promise<void>;
   checkpoint(): void;
+  runInTransaction?<T>(fn: () => T): T;
   close(): void;
 }

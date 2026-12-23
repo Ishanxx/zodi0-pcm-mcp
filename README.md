@@ -151,6 +151,22 @@ docker compose up -d --build
 ### Optional Secondary Host (Fly.io)
 A secondary [`fly.toml`](fly.toml) is included with auto-stop/start scaling to zero and a `/data` volume mount.
 
+### Optional Host (Cloudflare Workers + SQLite Durable Objects)
+This repository also includes a Cloudflare Workers adapter ([`src/cloudflare/worker.ts`](src/cloudflare/worker.ts), [`src/cloudflare/do-sqlite-driver.ts`](src/cloudflare/do-sqlite-driver.ts), and [`cloudflare.config.ts`](cloudflare.config.ts)) backed by **SQLite Durable Objects** (available on the Workers Free plan with zero external database round-trips) and `@modelcontextprotocol/sdk`'s `WebStandardStreamableHTTPServerTransport`.
+
+```bash
+npm install
+npm run build:cloudflare   # bundles dist-cf/worker.js
+npm install --global cf
+cf deploy
+```
+
+Then set `PCM_ADMIN_PASSWORD` as a Worker secret (never commit it):
+- In the Cloudflare Dashboard: **Workers & Pages → `zyrog2i-pcm` → Settings → Variables and Secrets → Add secret** (`PCM_ADMIN_PASSWORD`).
+- Or via CLI: `npx wrangler secret put PCM_ADMIN_PASSWORD --name zyrog2i-pcm`.
+
+> **Note:** Local filesystem snapshot export (`pcm_snapshot_export`) is unavailable on Cloudflare Workers; use `pcm_context_bundle_get` with `include_all_project_entities: true` for portable full-project audits.
+
 ---
 
 ## Configuration Reference

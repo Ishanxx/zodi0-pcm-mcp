@@ -1,4 +1,4 @@
-import * as http from 'node:http';
+import type * as http from 'node:http';
 import type { PcmConfig } from '../config.js';
 import { PcmError } from '../domain/errors.js';
 import { AGENT_CAPABILITY_SUMMARY, SUPPORTED_SCOPES } from '../mcp/scopes.js';
@@ -23,7 +23,7 @@ function sendConsentHtml(res: http.ServerResponse, statusCode: number, html: str
   });
 }
 
-function renderConsentPage(params: {
+export function renderConsentPage(params: {
   clientName: string;
   isRecognized: boolean;
   redirectUri: string;
