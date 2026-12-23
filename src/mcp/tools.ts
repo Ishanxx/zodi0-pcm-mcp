@@ -1,4 +1,5 @@
-import { normalizeError } from '../domain/errors';
+import type { ToolProfile } from '../config.js';
+import { PcmError, normalizeError } from '../domain/errors.js';
 import {
   ARTIFACT_VERIFICATION_VALUES,
   ASSUMPTION_HANDLING_VALUES,
@@ -20,78 +21,64 @@ import {
   TONE_VALUES,
   VERBOSITY_VALUES,
   VERIFICATION_EFFORT_VALUES,
-} from '../domain/schemas';
-import { PcmService } from '../services/pcm-service';
+} from '../domain/schemas.js';
+import type { PcmService } from '../services/pcm-service.js';
+import { type PcmScope, hasRequiredScope } from './scopes.js';
 
 export interface McpToolDefinition {
   name: string;
   description: string;
   readOnlyHint: boolean;
+  requiredScope: PcmScope;
+  core: boolean;
   inputSchema: {
     type: 'object';
     properties: Record<string, unknown>;
     required?: string[];
     additionalProperties?: boolean;
   };
-  handler: (service: PcmService, args: Record<string, unknown>) => unknown;
+  handler: (service: PcmService, args: Record<string, unknown>) => unknown | Promise<unknown>;
 }
 
 const WRITE_METADATA_PROPS = {
-  idempotency_key: {
-    type: 'string',
-    description: 'Optional idempotency key. Same key + same payload replays safely; same key + different payload fails.',
-  },
-  correlation_id: {
-    type: 'string',
-    description: 'Optional correlation ID recorded in the atomic operational receipt.',
-  },
-  actor_attribution: {
-    type: 'string',
-    description: 'Optional descriptive actor attribution recorded in the operational receipt (not authentication).',
-  },
+  idempotency_key: { type: 'string', description: 'Optional idempotency key for safe retries.' },
+  correlation_id: { type: 'string', description: 'Optional receipt correlation ID.' },
+  actor_attribution: { type: 'string', description: 'Optional actor label (not auth).' },
 };
 
 const PAGINATION_PROPS = {
-  limit: {
-    type: 'integer',
-    minimum: 1,
-    maximum: 100,
-    default: 20,
-    description: 'Maximum number of records to return (1..100).',
-  },
-  offset: {
-    type: 'integer',
-    minimum: 0,
-    default: 0,
-    description: 'Pagination offset (>= 0).',
-  },
+  limit: { type: 'integer', minimum: 1, maximum: 100, default: 20 },
+  offset: { type: 'integer', minimum: 0, default: 0 },
 };
 
+/**
+ * 30 concise, pcm_* namespaced tools (duplicate pcm_knowledge_navigation_get_update removed).
+ * Exactly 8 tools are flagged `core: true` for low-token-overhead `?profile=core` usage.
+ */
 export const PCM_TOOLS: McpToolDefinition[] = [
-  // 1. Health & Schema Readiness
+  // 1. Health
   {
     name: 'pcm_health',
-    description: 'Check PCM server health, readiness, configured namespace, and SQLite database schema/migration status.',
+    description: 'Check PCM readiness, namespace, schema version, and record counts.',
     readOnlyHint: true,
-    inputSchema: {
-      type: 'object',
-      properties: {},
-      additionalProperties: false,
-    },
+    requiredScope: 'pcm:read',
+    core: true,
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     handler: (service, args) => service.health(args),
   },
 
   // 2. Bounded Context Bundle
   {
     name: 'pcm_context_bundle_get',
-    description:
-      'Retrieve a bounded task/project context bundle with confirmed specification, status, blockers, open questions, relevant decisions, artifacts, and recent receipts; includes entity versions and omitted-section indicators.',
+    description: 'Resume a task or project with a bounded bundle of spec, status, blockers, decisions, memories, artifacts, and receipts.',
     readOnlyHint: true,
+    requiredScope: 'pcm:read',
+    core: true,
     inputSchema: {
       type: 'object',
       properties: {
-        task_id: { type: 'string', description: 'Target Task Maxer task ID.' },
-        project_id: { type: 'string', description: 'Target project ID.' },
+        task_id: { type: 'string' },
+        project_id: { type: 'string' },
         max_decisions: { type: 'integer', minimum: 1, maximum: 25, default: 5 },
         max_artifacts: { type: 'integer', minimum: 1, maximum: 25, default: 10 },
         max_routes: { type: 'integer', minimum: 1, maximum: 25, default: 5 },
@@ -103,23 +90,22 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     handler: (service, args) => service.contextBundleGet(args),
   },
 
-  // 3. Profile Get & Update
+  // 3. Profile
   {
     name: 'pcm_profile_get',
-    description: 'Retrieve the durable user interaction/preference profile for the configured namespace.',
+    description: 'Get the user interaction preference profile for this workspace.',
     readOnlyHint: true,
-    inputSchema: {
-      type: 'object',
-      properties: {},
-      additionalProperties: false,
-    },
+    requiredScope: 'pcm:read',
+    core: false,
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     handler: (service, args) => service.profileGet(args),
   },
   {
     name: 'pcm_profile_update',
-    description:
-      'Update allowlisted user profile interaction preferences using optimistic concurrency (expected_version). Never overrides safety, truthfulness, or verification rules.',
+    description: 'Update allowlisted interaction preferences with expected_version.',
     readOnlyHint: false,
+    requiredScope: 'pcm:write',
+    core: false,
     inputSchema: {
       type: 'object',
       properties: {
@@ -140,12 +126,13 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     handler: (service, args) => service.profileUpdate(args),
   },
 
-  // 4. Memory Operations
+  // 4. Memories
   {
     name: 'pcm_memory_create',
-    description:
-      'Explicitly persist a long-term memory record distinguishing confirmed_fact, assumption, model_claim, preference, and working_note. Rejects credentials/secrets.',
+    description: 'Save a durable memory (fact, assumption, model_claim, preference, or working_note). Rejects secrets.',
     readOnlyHint: false,
+    requiredScope: 'pcm:write',
+    core: true,
     inputSchema: {
       type: 'object',
       properties: {
@@ -171,8 +158,10 @@ export const PCM_TOOLS: McpToolDefinition[] = [
   },
   {
     name: 'pcm_memory_search',
-    description: 'Search explicitly saved memories with filters and bounded pagination.',
+    description: 'Search saved memories by text, tag, type, scope, project, or task.',
     readOnlyHint: true,
+    requiredScope: 'pcm:read',
+    core: true,
     inputSchema: {
       type: 'object',
       properties: {
@@ -184,6 +173,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
         tag: { type: 'string' },
         status: { type: 'string', enum: [...MEMORY_STATUS_VALUES], default: 'active' },
         include_expired: { type: 'boolean', default: false },
+        include_all_statuses: { type: 'boolean', default: false },
         ...PAGINATION_PROPS,
       },
       additionalProperties: false,
@@ -192,8 +182,10 @@ export const PCM_TOOLS: McpToolDefinition[] = [
   },
   {
     name: 'pcm_memory_update',
-    description: 'Update an existing memory record using expected_version.',
+    description: 'Update a memory record using expected_version.',
     readOnlyHint: false,
+    requiredScope: 'pcm:write',
+    core: false,
     inputSchema: {
       type: 'object',
       properties: {
@@ -217,8 +209,10 @@ export const PCM_TOOLS: McpToolDefinition[] = [
   },
   {
     name: 'pcm_memory_archive',
-    description: 'Archive a memory record (default non-destructive removal) using expected_version.',
+    description: 'Soft-archive a memory record using expected_version.',
     readOnlyHint: false,
+    requiredScope: 'pcm:write',
+    core: false,
     inputSchema: {
       type: 'object',
       properties: {
@@ -233,9 +227,10 @@ export const PCM_TOOLS: McpToolDefinition[] = [
   },
   {
     name: 'pcm_memory_forget',
-    description:
-      'Permanently forget and purge a memory from active storage, search indexes, and audit receipts. Requires confirm_permanent_delete=true and confirmation_phrase="PERMANENTLY_FORGET".',
+    description: 'Permanently purge a memory from storage, index, idempotency cache, and receipts. Requires confirmation_phrase="PERMANENTLY_FORGET".',
     readOnlyHint: false,
+    requiredScope: 'pcm:write',
+    core: false,
     inputSchema: {
       type: 'object',
       properties: {
@@ -251,11 +246,13 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     handler: (service, args) => service.memoryForget(args),
   },
 
-  // 5. Project Operations
+  // 5. Projects
   {
     name: 'pcm_project_create',
-    description: 'Create a project grouping Task Maxer tasks and artifact references.',
+    description: 'Create a project grouping tasks and artifact references.',
     readOnlyHint: false,
+    requiredScope: 'pcm:write',
+    core: false,
     inputSchema: {
       type: 'object',
       properties: {
@@ -275,13 +272,13 @@ export const PCM_TOOLS: McpToolDefinition[] = [
   },
   {
     name: 'pcm_project_get',
-    description: 'Get a project record and its linked task/artifact reference IDs.',
+    description: 'Get a project with its linked task and artifact IDs.',
     readOnlyHint: true,
+    requiredScope: 'pcm:read',
+    core: false,
     inputSchema: {
       type: 'object',
-      properties: {
-        id: { type: 'string' },
-      },
+      properties: { id: { type: 'string' } },
       required: ['id'],
       additionalProperties: false,
     },
@@ -289,8 +286,10 @@ export const PCM_TOOLS: McpToolDefinition[] = [
   },
   {
     name: 'pcm_project_list',
-    description: 'List projects in the configured namespace with bounded pagination.',
+    description: 'List projects in this workspace with optional status filter.',
     readOnlyHint: true,
+    requiredScope: 'pcm:read',
+    core: true,
     inputSchema: {
       type: 'object',
       properties: {
@@ -305,6 +304,8 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     name: 'pcm_project_update',
     description: 'Update a project record using expected_version.',
     readOnlyHint: false,
+    requiredScope: 'pcm:write',
+    core: false,
     inputSchema: {
       type: 'object',
       properties: {
@@ -324,12 +325,13 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     handler: (service, args) => service.projectUpdate(args),
   },
 
-  // 6. Task / Task Maxer Operations
+  // 6. Tasks (Task Maxer)
   {
     name: 'pcm_task_create',
-    description:
-      'Create a Task Maxer task with confirmed specification (distinct from assumptions), constraints, acceptance criteria, status, dependencies, open questions, blockers, and verification status.',
+    description: 'Create a Task Maxer task with confirmed_specification, constraints, blockers, and acceptance criteria.',
     readOnlyHint: false,
+    requiredScope: 'pcm:write',
+    core: true,
     inputSchema: {
       type: 'object',
       properties: {
@@ -348,11 +350,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
         dependency_refs: { type: 'array', items: { type: 'string' } },
         open_questions: { type: 'array' },
         blockers: { type: 'array' },
-        verification_status: {
-          type: 'string',
-          enum: [...TASK_VERIFICATION_VALUES],
-          default: 'not_started',
-        },
+        verification_status: { type: 'string', enum: [...TASK_VERIFICATION_VALUES], default: 'not_started' },
         provenance: { type: 'object' },
         ...WRITE_METADATA_PROPS,
       },
@@ -365,11 +363,11 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     name: 'pcm_task_get',
     description: 'Get a Task Maxer task by ID.',
     readOnlyHint: true,
+    requiredScope: 'pcm:read',
+    core: false,
     inputSchema: {
       type: 'object',
-      properties: {
-        id: { type: 'string' },
-      },
+      properties: { id: { type: 'string' } },
       required: ['id'],
       additionalProperties: false,
     },
@@ -377,8 +375,10 @@ export const PCM_TOOLS: McpToolDefinition[] = [
   },
   {
     name: 'pcm_task_list',
-    description: 'List Task Maxer tasks with bounded pagination and optional filters.',
+    description: 'List Task Maxer tasks with optional project, status, and priority filters.',
     readOnlyHint: true,
+    requiredScope: 'pcm:read',
+    core: true,
     inputSchema: {
       type: 'object',
       properties: {
@@ -393,9 +393,10 @@ export const PCM_TOOLS: McpToolDefinition[] = [
   },
   {
     name: 'pcm_task_update',
-    description:
-      'Validated update of a Task Maxer task using expected_version. Enforces status transitions, completion verification criteria, and prevents silently discarding blockers, dependencies, or open questions.',
+    description: 'Checkpoint/update a task with expected_version. Enforces transitions and protects unresolved blockers/questions/dependencies.',
     readOnlyHint: false,
+    requiredScope: 'pcm:write',
+    core: true,
     inputSchema: {
       type: 'object',
       properties: {
@@ -426,12 +427,13 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     handler: (service, args) => service.taskUpdate(args),
   },
 
-  // 7. Structured Decisions
+  // 7. Decisions
   {
     name: 'pcm_decision_append',
-    description:
-      'Validate and record a structured task decision (from a decision layer such as Laya) without inventing scores or probabilities.',
+    description: 'Record a structured decision with options and chosen_option without inventing scores.',
     readOnlyHint: false,
+    requiredScope: 'pcm:write',
+    core: false,
     inputSchema: {
       type: 'object',
       properties: {
@@ -469,14 +471,13 @@ export const PCM_TOOLS: McpToolDefinition[] = [
   },
   {
     name: 'pcm_decision_list',
-    description: 'List structured decisions recorded for a task with bounded pagination.',
+    description: 'List structured decisions for a task.',
     readOnlyHint: true,
+    requiredScope: 'pcm:read',
+    core: false,
     inputSchema: {
       type: 'object',
-      properties: {
-        task_id: { type: 'string' },
-        ...PAGINATION_PROPS,
-      },
+      properties: { task_id: { type: 'string' }, ...PAGINATION_PROPS },
       required: ['task_id'],
       additionalProperties: false,
     },
@@ -486,9 +487,10 @@ export const PCM_TOOLS: McpToolDefinition[] = [
   // 8. Artifacts
   {
     name: 'pcm_artifact_register',
-    description:
-      'Register artifact metadata and a validated relative path inside PCM_ARTIFACT_ROOT (or passive external reference). Rejects path traversal and symlink escapes. Registration is not verification.',
+    description: 'Register artifact metadata with a validated relative path or passive external URI. Rejects traversal/symlinks.',
     readOnlyHint: false,
+    requiredScope: 'pcm:write',
+    core: false,
     inputSchema: {
       type: 'object',
       properties: {
@@ -503,11 +505,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
         size_bytes: { type: 'integer', minimum: 0 },
         checksum: { type: 'string' },
         provenance: { type: 'object' },
-        verification_status: {
-          type: 'string',
-          enum: [...ARTIFACT_VERIFICATION_VALUES],
-          default: 'unverified',
-        },
+        verification_status: { type: 'string', enum: [...ARTIFACT_VERIFICATION_VALUES], default: 'unverified' },
         ...WRITE_METADATA_PROPS,
       },
       required: ['name', 'type', 'relative_path_or_external_reference'],
@@ -517,25 +515,25 @@ export const PCM_TOOLS: McpToolDefinition[] = [
   },
   {
     name: 'pcm_artifact_list',
-    description: 'List artifact metadata records for a task or project with bounded pagination.',
+    description: 'List artifact metadata records for a task or project.',
     readOnlyHint: true,
+    requiredScope: 'pcm:read',
+    core: false,
     inputSchema: {
       type: 'object',
-      properties: {
-        task_id: { type: 'string' },
-        project_id: { type: 'string' },
-        ...PAGINATION_PROPS,
-      },
+      properties: { task_id: { type: 'string' }, project_id: { type: 'string' }, ...PAGINATION_PROPS },
       additionalProperties: false,
     },
     handler: (service, args) => service.artifactList(args),
   },
 
-  // 9. Operational Receipts
+  // 9. Receipts
   {
     name: 'pcm_receipt_append',
     description: 'Append an immutable operational receipt.',
     readOnlyHint: false,
+    requiredScope: 'pcm:write',
+    core: false,
     inputSchema: {
       type: 'object',
       properties: {
@@ -559,8 +557,10 @@ export const PCM_TOOLS: McpToolDefinition[] = [
   },
   {
     name: 'pcm_receipt_search',
-    description: 'Search immutable operational receipts with bounded pagination.',
+    description: 'Search immutable operational receipts.',
     readOnlyHint: true,
+    requiredScope: 'pcm:read',
+    core: false,
     inputSchema: {
       type: 'object',
       properties: {
@@ -580,9 +580,10 @@ export const PCM_TOOLS: McpToolDefinition[] = [
   // 10. Runtime Routes
   {
     name: 'pcm_runtime_route_append',
-    description:
-      'Append a runtime route record for a live task, keeping status, assessment_confidence, selection_probability, suitability_score, observations, and evidence_refs distinct.',
+    description: 'Append a runtime route record keeping status, confidence, probability, and suitability distinct.',
     readOnlyHint: false,
+    requiredScope: 'pcm:write',
+    core: false,
     inputSchema: {
       type: 'object',
       properties: {
@@ -605,8 +606,10 @@ export const PCM_TOOLS: McpToolDefinition[] = [
   },
   {
     name: 'pcm_runtime_route_list',
-    description: 'List runtime route records for a task with bounded pagination.',
+    description: 'List runtime route records for a task.',
     readOnlyHint: true,
+    requiredScope: 'pcm:read',
+    core: false,
     inputSchema: {
       type: 'object',
       properties: {
@@ -623,9 +626,10 @@ export const PCM_TOOLS: McpToolDefinition[] = [
   // 11. Capability Observations
   {
     name: 'pcm_capability_observation_record',
-    description:
-      'Record a supplied capability observation (static_capability, measured_performance, or last_known_availability). PCM never probes hardware.',
+    description: 'Record a supplied runtime capability observation (PCM never probes hardware).',
     readOnlyHint: false,
+    requiredScope: 'pcm:write',
+    core: false,
     inputSchema: {
       type: 'object',
       properties: {
@@ -647,9 +651,10 @@ export const PCM_TOOLS: McpToolDefinition[] = [
   },
   {
     name: 'pcm_capability_observation_get',
-    description:
-      'Retrieve supplied capability observations with explicit freshness/staleness indicators.',
+    description: 'Retrieve supplied capability observations with freshness/staleness flags.',
     readOnlyHint: true,
+    requiredScope: 'pcm:read',
+    core: false,
     inputSchema: {
       type: 'object',
       properties: {
@@ -664,17 +669,16 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     handler: (service, args) => service.capabilityObservationGet(args),
   },
 
-  // 12. Knowledge Navigation (Separate Get, Separate Update, and Named Combined Tool)
+  // 12. Knowledge Navigation (2 dedicated tools; duplicate combined tool removed)
   {
     name: 'pcm_knowledge_navigation_get',
-    description:
-      'Retrieve compact, task-scoped domain/subject/chapter/concept pointers and prerequisite/source references.',
+    description: 'Get task-scoped domain/subject/concept pointers and unresolved items.',
     readOnlyHint: true,
+    requiredScope: 'pcm:read',
+    core: false,
     inputSchema: {
       type: 'object',
-      properties: {
-        task_id: { type: 'string' },
-      },
+      properties: { task_id: { type: 'string' } },
       required: ['task_id'],
       additionalProperties: false,
     },
@@ -682,9 +686,10 @@ export const PCM_TOOLS: McpToolDefinition[] = [
   },
   {
     name: 'pcm_knowledge_navigation_update',
-    description:
-      'Create or update compact, task-scoped domain/subject/chapter/concept pointers and prerequisite/source references using expected_version.',
+    description: 'Create (expected_version=0) or update task-scoped knowledge navigation pointers.',
     readOnlyHint: false,
+    requiredScope: 'pcm:write',
+    core: false,
     inputSchema: {
       type: 'object',
       properties: {
@@ -699,57 +704,23 @@ export const PCM_TOOLS: McpToolDefinition[] = [
         unresolved_items: { type: 'array', items: { type: 'string' } },
         ...WRITE_METADATA_PROPS,
       },
-      required: [
-        'task_id',
-        'expected_version',
-        'domain',
-        'subject',
-        'chapter_or_concept',
-        'current_position',
-      ],
+      required: ['task_id', 'expected_version', 'domain', 'subject', 'chapter_or_concept', 'current_position'],
       additionalProperties: false,
     },
     handler: (service, args) => service.knowledgeNavigationUpdate(args),
-  },
-  {
-    name: 'pcm_knowledge_navigation_get_update',
-    description:
-      'Retrieve or update compact, task-scoped domain/subject/chapter/concept pointers and prerequisite/source references using expected_version.',
-    readOnlyHint: false,
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['get', 'update'] },
-        task_id: { type: 'string' },
-        expected_version: { type: 'integer', minimum: 0 },
-        domain: { type: 'string' },
-        subject: { type: 'string' },
-        chapter_or_concept: { type: 'string' },
-        current_position: { type: 'string' },
-        prerequisite_refs: { type: 'array', items: { type: 'string' } },
-        source_refs: { type: 'array', items: { type: 'string' } },
-        unresolved_items: { type: 'array', items: { type: 'string' } },
-        ...WRITE_METADATA_PROPS,
-      },
-      required: ['task_id'],
-      additionalProperties: false,
-    },
-    handler: (service, args) => service.knowledgeNavigationGetUpdate(args),
   },
 
   // 13. Consistent Snapshot Export
   {
     name: 'pcm_snapshot_export',
-    description:
-      'Export a consistent namespace-scoped JSON snapshot with schema/version manifest to the controlled export directory using SQLite online backup.',
+    description: 'Export a consistent, redacted, namespace-scoped JSON snapshot using SQLite online backup.',
     readOnlyHint: false,
+    requiredScope: 'pcm:write',
+    core: false,
     inputSchema: {
       type: 'object',
       properties: {
-        label: {
-          type: 'string',
-          description: 'Optional alphanumeric label included in the generated safe filename.',
-        },
+        label: { type: 'string', description: 'Optional alphanumeric snapshot label.' },
       },
       additionalProperties: false,
     },
@@ -757,67 +728,74 @@ export const PCM_TOOLS: McpToolDefinition[] = [
   },
 ];
 
-export function executeToolCall(
+export function getToolsForProfile(profile: ToolProfile): McpToolDefinition[] {
+  return profile === 'core' ? PCM_TOOLS.filter((t) => t.core) : PCM_TOOLS;
+}
+
+export async function executeToolCall(
   service: PcmService,
   toolName: string,
-  rawArgs: unknown
-): {
-  isError?: boolean;
+  rawArgs: unknown,
+  options?: { profile?: ToolProfile; grantedScopes?: readonly string[] }
+): Promise<{
+  isError: boolean;
   content: Array<{ type: 'text'; text: string }>;
-  structuredContent?: Record<string, unknown>;
-} {
+}> {
   const tool = PCM_TOOLS.find((t) => t.name === toolName);
   if (!tool) {
     const errPayload = {
       ok: false,
+      tool: toolName,
+      error: { code: 'INVALID_INPUT', message: `Unknown PCM tool: "${toolName}"` },
+    };
+    return { isError: true, content: [{ type: 'text', text: JSON.stringify(errPayload) }] };
+  }
+
+  if (options?.profile === 'core' && !tool.core) {
+    const errPayload = {
+      ok: false,
+      tool: toolName,
       error: {
         code: 'INVALID_INPUT',
-        message: `Unknown PCM tool: "${toolName}"`,
+        message: `Tool "${toolName}" is not exposed under profile=core. Reconnect with ?profile=full or set PCM_TOOL_PROFILE=full.`,
       },
     };
-    return {
-      isError: true,
-      content: [{ type: 'text', text: JSON.stringify(errPayload) }],
-      structuredContent: errPayload,
+    return { isError: true, content: [{ type: 'text', text: JSON.stringify(errPayload) }] };
+  }
+
+  if (options?.grantedScopes && !hasRequiredScope(options.grantedScopes, tool.requiredScope)) {
+    const errPayload = {
+      ok: false,
+      tool: toolName,
+      error: {
+        code: 'PERMISSION_DENIED',
+        message: `Missing required OAuth scope "${tool.requiredScope}" for tool "${toolName}".`,
+      },
     };
+    return { isError: true, content: [{ type: 'text', text: JSON.stringify(errPayload) }] };
   }
 
   try {
-    const argsObj =
-      rawArgs === undefined || rawArgs === null
-        ? {}
-        : typeof rawArgs === 'object' && !Array.isArray(rawArgs)
-          ? (rawArgs as Record<string, unknown>)
-          : (() => {
-              throw new Error('Tool arguments must be a JSON object');
-            })();
+    let argsObj: Record<string, unknown>;
+    if (rawArgs === undefined || rawArgs === null) {
+      argsObj = {};
+    } else if (typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+      argsObj = rawArgs as Record<string, unknown>;
+    } else {
+      throw new PcmError('INVALID_INPUT', 'Tool arguments must be a JSON object');
+    }
 
-    const data = tool.handler(service, argsObj);
-    const okPayload = {
-      ok: true,
-      tool: toolName,
-      data,
-    };
-    return {
-      isError: false,
-      content: [{ type: 'text', text: JSON.stringify(okPayload) }],
-      structuredContent: okPayload,
-    };
+    const data = await tool.handler(service, argsObj);
+    const okPayload = { ok: true, tool: toolName, data };
+    // Omit structuredContent per MCP 2025-11-25 because tools do not declare outputSchema.
+    return { isError: false, content: [{ type: 'text', text: JSON.stringify(okPayload) }] };
   } catch (err) {
     const pcmErr = normalizeError(err);
     service.logger.warn(`Tool "${toolName}" failed with ${pcmErr.code}: ${pcmErr.message}`, {
       tool: toolName,
       code: pcmErr.code,
     });
-    const errPayload = {
-      ok: false,
-      tool: toolName,
-      error: pcmErr.toJSON(),
-    };
-    return {
-      isError: true,
-      content: [{ type: 'text', text: JSON.stringify(errPayload) }],
-      structuredContent: errPayload,
-    };
+    const errPayload = { ok: false, tool: toolName, error: pcmErr.toJSON() };
+    return { isError: true, content: [{ type: 'text', text: JSON.stringify(errPayload) }] };
   }
 }

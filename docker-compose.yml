@@ -1,0 +1,30 @@
+services:
+  zyrog2i-pcm:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: zyrog2i-pcm-mcp
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8080}:8080"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      PCM_TRANSPORT: http
+      HOST: 0.0.0.0
+      PORT: 8080
+      PCM_DATA_DIR: /data
+      PCM_ARTIFACT_ROOT: /data/artifacts
+      PCM_EXPORT_DIR: /data/exports
+    volumes:
+      - pcm_data:/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  pcm_data:

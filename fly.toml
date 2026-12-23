@@ -1,0 +1,41 @@
+# Optional secondary deployment manifest for Fly.io (Railway is primary; see railway.json).
+# Before deploying: fly apps create <your-app> && fly volumes create pcm_data --size 1 --region sin
+
+app = "zyrog2i-pcm-mcp"
+primary_region = "sin"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  PCM_TRANSPORT = "http"
+  HOST = "0.0.0.0"
+  PORT = "8080"
+  PCM_DATA_DIR = "/data"
+  PCM_ARTIFACT_ROOT = "/data/artifacts"
+  PCM_EXPORT_DIR = "/data/exports"
+  PCM_ENABLE_SSE_STREAM = "false"
+  PCM_TRUST_PROXY = "true"
+
+[mounts]
+  source = "pcm_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+  processes = ["app"]
+
+  [[http_service.checks]]
+    grace_period = "10s"
+    interval = "30s"
+    method = "GET"
+    timeout = "5s"
+    path = "/healthz"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

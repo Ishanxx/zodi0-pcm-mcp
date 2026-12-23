@@ -1,26 +1,34 @@
 {
   "name": "zyrog2i-pcm-deployment-mcp",
-  "version": "2.0.0",
-  "description": "ZyroG2i Persistent Context Manager (PCM) & Task Maxer Deployment MCP Server (MVP v2)",
+  "version": "3.0.0",
+  "description": "ZyroG2i Persistent Context Manager (PCM) & Task Maxer remote + local MCP server with OAuth 2.1, PKCE, DCR, API key fallback, and durable SQLite WAL persistence.",
   "license": "MIT",
+  "type": "module",
   "main": "dist/index.js",
   "bin": {
     "pcm-mcp-server": "dist/index.js"
   },
   "scripts": {
-    "build:native": "node scripts/build.cjs --native-only",
-    "build": "node scripts/build.cjs",
-    "typecheck": "node scripts/typecheck.cjs",
+    "build": "tsc -p tsconfig.json",
+    "build:tests": "tsc -p tsconfig.test.json",
+    "typecheck": "tsc -p tsconfig.test.json --noEmit",
     "start": "node dist/index.js",
-    "test": "node scripts/run-tests.cjs",
-    "test:unit": "node scripts/run-tests.cjs unit",
-    "test:integration": "node scripts/run-tests.cjs integration",
-    "test:security": "node scripts/run-tests.cjs security"
+    "start:http": "node dist/index.js --transport http",
+    "start:stdio": "node dist/index.js --transport stdio",
+    "test": "npm run build && npm run build:tests && node --test dist-test/tests/unit/*.test.js dist-test/tests/integration/*.test.js dist-test/tests/security/*.test.js",
+    "test:unit": "npm run build:tests && node --test dist-test/tests/unit/*.test.js",
+    "test:integration": "npm run build && npm run build:tests && node --test dist-test/tests/integration/*.test.js",
+    "test:security": "npm run build:tests && node --test dist-test/tests/security/*.test.js"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=22.13.0"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.0.0"
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
   }
 }

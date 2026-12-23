@@ -1,0 +1,14 @@
+node_modules
+dist
+dist-test
+data
+.git
+.github
+tests
+*.sqlite*
+.env
+.env.*
+!.env.example
+*.md
+*.log
+*.zip

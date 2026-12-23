@@ -1,8 +1,12 @@
 export const PCM_ERROR_CODES = [
   'INVALID_INPUT',
   'NOT_FOUND',
+  'CONFLICT',
   'VERSION_CONFLICT',
+  'UNAUTHORIZED',
+  'FORBIDDEN',
   'PERMISSION_DENIED',
+  'RATE_LIMITED',
   'NAMESPACE_MISMATCH',
   'INVALID_STATE_TRANSITION',
   'DUPLICATE_IDEMPOTENCY_KEY',
@@ -63,15 +67,23 @@ export function normalizeError(err: unknown): PcmError {
     return new PcmError(shaped.code, shaped.message, shaped.details);
   }
   if (err instanceof Error) {
-    if (err.message.includes('FOREIGN KEY constraint failed') || err.message.includes('SQLITE_ERROR (787)')) {
-      return new PcmError('INTEGRITY_ERROR', 'Foreign key constraint failed', {
-        cause: err.message,
-      });
+    const msg = err.message ?? '';
+    if (msg.includes('FOREIGN KEY constraint failed') || msg.includes('SQLITE_CONSTRAINT_FOREIGNKEY')) {
+      return new PcmError('INTEGRITY_ERROR', 'Foreign key constraint failed');
     }
-    if (err.message.includes('STORAGE_UNAVAILABLE')) {
-      return new PcmError('STORAGE_UNAVAILABLE', err.message);
+    if (msg.includes('UNIQUE constraint failed') || msg.includes('PRIMARY KEY constraint failed')) {
+      return new PcmError('CONFLICT', 'Resource identifier or unique key is already in use');
     }
-    return new PcmError('INTERNAL_ERROR', err.message);
+    if (msg.includes('CHECK constraint failed')) {
+      return new PcmError('INVALID_INPUT', 'Database check constraint rejected input');
+    }
+    if (msg.includes('SQLITE_BUSY') || msg.includes('database is locked')) {
+      return new PcmError('STORAGE_UNAVAILABLE', 'Database is temporarily busy; retry shortly');
+    }
+    if (msg.includes('STORAGE_UNAVAILABLE')) {
+      return new PcmError('STORAGE_UNAVAILABLE', msg);
+    }
+    return new PcmError('INTERNAL_ERROR', msg);
   }
   return new PcmError('INTERNAL_ERROR', String(err));
 }
