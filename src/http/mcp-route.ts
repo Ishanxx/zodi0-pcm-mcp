@@ -46,6 +46,7 @@ function normalizeAcceptHeader(req: http.IncomingMessage): void {
 function resolveProfileParam(url: URL, fallback: ToolProfile): ToolProfile {
   const q = url.searchParams.get('profile')?.toLowerCase().trim();
   if (q === 'core') return 'core';
+  if (q === 'standard') return 'standard';
   if (q === 'full') return 'full';
   return fallback;
 }
@@ -271,6 +272,8 @@ export async function handleMcpHttpRoute(
   // 2) Zero "Already connected to a transport" collisions under concurrent calls
   const server = createMcpProtocolServer(scopedService, {
     profile: effectiveProfile,
+    extraTools: config.extraTools,
+    disabledTools: config.disabledTools,
     grantedScopes: principal.scopes,
   });
   const transport = new StreamableHTTPServerTransport({

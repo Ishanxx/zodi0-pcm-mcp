@@ -18,7 +18,7 @@ function expectPcmError(fn: () => unknown, expectedCode: string): PcmError {
   assert.fail(`Expected PcmError(${expectedCode}), but function succeeded`);
 }
 
-test('SQLite storage rejects :memory: and file::memory: URIs, enforces foreign keys and v2 migrations', () => {
+test('SQLite storage rejects :memory: and file::memory: URIs, enforces foreign keys and v3 migrations', () => {
   expectPcmError(() => new SqliteDatabase(':memory:'), 'STORAGE_UNAVAILABLE');
   expectPcmError(() => new SqliteDatabase('file::memory:?cache=shared'), 'STORAGE_UNAVAILABLE');
 
@@ -27,7 +27,7 @@ test('SQLite storage rejects :memory: and file::memory: URIs, enforces foreign k
     assert.equal(env.db.foreignKeysEnabled(), true);
     const status = env.db.getSchemaStatus();
     assert.equal(status.is_up_to_date, true);
-    assert.equal(status.current_version, 2);
+    assert.equal(status.current_version, 3);
 
     expectPcmError(
       () =>
@@ -45,14 +45,115 @@ test('SQLite storage rejects :memory: and file::memory: URIs, enforces foreign k
   }
 });
 
-test('Tool registry exposes exactly 30 tools (full) and 8 tools (core), without duplicate combined tool', () => {
+test('Migration v2 -> v3 preserves existing mcp_sessions rows and allows tool_profile=standard', async () => {
+  const { MIGRATIONS, computeMigrationChecksum } = await import('../../src/storage/migrations/index.js');
+  const os = await import('node:os');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pcm-mig-v2-v3-'));
+  const db = new SqliteDatabase(path.join(tmpDir, 'pcm.sqlite'));
+  try {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        version INTEGER PRIMARY KEY,
+        name TEXT NOT NULL,
+        checksum TEXT NOT NULL,
+        applied_at TEXT NOT NULL
+      );
+    `);
+    const now = new Date().toISOString();
+    for (const mig of MIGRATIONS.filter((m) => m.version <= 2)) {
+      db.transaction(() => {
+        db.exec(mig.sql);
+        db.run(
+          'INSERT INTO schema_migrations (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)',
+          [mig.version, mig.name, computeMigrationChecksum(mig.sql), now]
+        );
+      });
+    }
+    db.run(
+      `INSERT INTO workspaces (id, namespace_id, name, created_at, updated_at)
+       VALUES ('ws_v3', 'unit_mig_v3', 'V3 WS', ?, ?)`,
+      [now, now]
+    );
+    db.run(
+      `INSERT INTO mcp_sessions (
+        session_id, workspace_id, namespace_id, auth_method, credential_id,
+        tool_profile, request_count, created_at, last_seen_at, expires_at
+      ) VALUES ('sess_core', 'ws_v3', 'unit_mig_v3', 'api_key', 'k1', 'core', 2, ?, ?, ?)`,
+      [now, now, now]
+    );
+    // Confirm v2 rejects 'standard' (CHECK constraint maps to INVALID_INPUT)
+    expectPcmError(
+      () =>
+        db.run(
+          `INSERT INTO mcp_sessions (
+            session_id, workspace_id, namespace_id, auth_method, credential_id,
+            tool_profile, request_count, created_at, last_seen_at, expires_at
+          ) VALUES ('sess_pre', 'ws_v3', 'unit_mig_v3', 'api_key', 'k1', 'standard', 1, ?, ?, ?)`,
+          [now, now, now]
+        ),
+      'INVALID_INPUT'
+    );
+
+    // Upgrade to v3
+    const migRes = db.runMigrations();
+    assert.deepEqual(migRes.appliedVersions, [3]);
+    assert.equal(migRes.currentVersion, 3);
+
+    db.run(
+      `INSERT INTO mcp_sessions (
+        session_id, workspace_id, namespace_id, auth_method, credential_id,
+        tool_profile, request_count, created_at, last_seen_at, expires_at
+      ) VALUES ('sess_std', 'ws_v3', 'unit_mig_v3', 'api_key', 'k1', 'standard', 1, ?, ?, ?)`,
+      [now, now, now]
+    );
+    const rows = db.all<{ session_id: string; tool_profile: string }>(
+      'SELECT session_id, tool_profile FROM mcp_sessions ORDER BY session_id ASC'
+    );
+    assert.deepEqual(rows, [
+      { session_id: 'sess_core', tool_profile: 'core' },
+      { session_id: 'sess_std', tool_profile: 'standard' },
+    ]);
+  } finally {
+    db.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Tool registry exposes 8 (core), 12 (standard), 30 (full) tools and honors extra/disabled overrides', () => {
   assert.equal(PCM_TOOLS.length, 30);
   assert.equal(getToolsForProfile('full').length, 30);
   assert.equal(getToolsForProfile('core').length, 8);
+  const standard = getToolsForProfile('standard').map((t) => t.name);
+  assert.equal(standard.length, 12);
+  for (const required of [
+    'pcm_project_create',
+    'pcm_memory_update',
+    'pcm_memory_archive',
+    'pcm_memory_forget',
+  ]) {
+    assert.ok(standard.includes(required), `standard profile must include ${required}`);
+  }
   assert.ok(!PCM_TOOLS.some((t) => t.name === 'pcm_knowledge_navigation_get_update'));
+
+  // PCM_EXTRA_TOOLS adds onto core/standard; PCM_DISABLED_TOOLS always wins
+  const corePlus = getToolsForProfile('core', {
+    extraTools: ['pcm_project_create', 'pcm_memory_update', 'nonexistent_tool'],
+  }).map((t) => t.name);
+  assert.equal(corePlus.length, 10);
+  assert.ok(corePlus.includes('pcm_project_create'));
+  assert.ok(corePlus.includes('pcm_memory_update'));
+
+  const disabledWins = getToolsForProfile('standard', {
+    extraTools: ['pcm_project_get', 'pcm_memory_forget'],
+    disabledTools: ['pcm_memory_forget', 'pcm_health'],
+  }).map((t) => t.name);
+  assert.equal(disabledWins.length, 11); // 12 + pcm_project_get - pcm_memory_forget - pcm_health
+  assert.ok(disabledWins.includes('pcm_project_get'));
+  assert.ok(!disabledWins.includes('pcm_memory_forget'));
+  assert.ok(!disabledWins.includes('pcm_health'));
 });
 
-test('executeToolCall omits structuredContent, enforces core profile, and returns INVALID_INPUT for non-object args', async () => {
+test('executeToolCall omits structuredContent, enforces core/standard/overrides, and rejects non-object args', async () => {
   const env = createIsolatedTestEnv('unit_tools');
   try {
     const okRes = await executeToolCall(env.service, 'pcm_health', {}, { profile: 'core' });
@@ -61,9 +162,26 @@ test('executeToolCall omits structuredContent, enforces core profile, and return
     const parsed = JSON.parse(okRes.content[0].text);
     assert.equal(parsed.data.storage.db_path, undefined, 'Remote health must redact host db_path');
 
-    const blockedRes = await executeToolCall(env.service, 'pcm_profile_get', {}, { profile: 'core' });
+    const blockedRes = await executeToolCall(env.service, 'pcm_project_create', { name: 'X' }, { profile: 'core' });
     assert.equal(blockedRes.isError, true);
     assert.equal(JSON.parse(blockedRes.content[0].text).error.code, 'INVALID_INPUT');
+
+    const stdAllowed = await executeToolCall(
+      env.service,
+      'pcm_project_create',
+      { name: 'Standard Allowed' },
+      { profile: 'standard' }
+    );
+    assert.equal(stdAllowed.isError, false);
+
+    const disabledRes = await executeToolCall(
+      env.service,
+      'pcm_memory_forget',
+      { id: 'mem_x', confirm_permanent_delete: true, confirmation_phrase: 'PERMANENTLY_FORGET' },
+      { profile: 'standard', extraTools: ['pcm_memory_forget'], disabledTools: ['pcm_memory_forget'] }
+    );
+    assert.equal(disabledRes.isError, true);
+    assert.ok(JSON.parse(disabledRes.content[0].text).error.message.includes('PCM_DISABLED_TOOLS'));
 
     const badArgsRes = await executeToolCall(env.service, 'pcm_health', ['not-an-object']);
     assert.equal(badArgsRes.isError, true);
@@ -243,13 +361,56 @@ test('Async snapshot export uses node:sqlite online backup, canonical checksum, 
     const exported = (await env.service.snapshotExport({ label: 'rel_v3' })) as Record<string, any>;
     assert.equal(exported.export_path, undefined, 'Remote export must omit host export_path');
     assert.equal(exported.manifest.namespace_id, 'unit_snapshot');
-    assert.equal(exported.manifest.schema_version, 2);
+    assert.equal(exported.manifest.schema_version, 3);
     assert.equal(exported.manifest.entity_counts.projects, 1);
 
     const filePath = path.join(env.config.exportDir, exported.filename);
     const raw = fs.readFileSync(filePath, 'utf8');
     assert.ok(!raw.includes('other_ns'));
     assert.ok(!raw.includes('Secret Other'));
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('pcm_project_create + pcm_task_update assigns, reassigns, unassigns, and rejects missing project_id', async () => {
+  const env = createIsolatedTestEnv('unit_task_proj_assign');
+  try {
+    const p1Res = await executeToolCall(env.service, 'pcm_project_create', { name: 'Project One' }, { profile: 'standard' });
+    assert.equal(p1Res.isError, false);
+    const p1 = JSON.parse(p1Res.content[0].text).data.entity;
+
+    const p2 = env.service.projectCreate({ name: 'Project Two' }).entity;
+    const task = env.service.taskCreate({ title: 'Unassigned task', confirmed_specification: 'Spec' }).entity;
+    assert.equal(task.project_id, null);
+
+    // Assign to Project One via pcm_task_update
+    const assignRes = await executeToolCall(
+      env.service,
+      'pcm_task_update',
+      { id: task.id, expected_version: 1, project_id: p1.id },
+      { profile: 'standard' }
+    );
+    assert.equal(assignRes.isError, false);
+    assert.equal(JSON.parse(assignRes.content[0].text).data.entity.project_id, p1.id);
+    assert.deepEqual(env.service.projectGet({ id: p1.id }).task_ids, [task.id]);
+
+    // Reassign to Project Two
+    const reassign = env.service.taskUpdate({ id: task.id, expected_version: 2, project_id: p2.id }).entity;
+    assert.equal(reassign.project_id, p2.id);
+    assert.deepEqual(env.service.projectGet({ id: p1.id }).task_ids, []);
+    assert.deepEqual(env.service.projectGet({ id: p2.id }).task_ids, [task.id]);
+
+    // Reject missing project_id with NOT_FOUND
+    expectPcmError(
+      () => env.service.taskUpdate({ id: task.id, expected_version: 3, project_id: 'proj_missing_xyz' }),
+      'NOT_FOUND'
+    );
+
+    // Unassign cleanly with null
+    const unassigned = env.service.taskUpdate({ id: task.id, expected_version: 3, project_id: null }).entity;
+    assert.equal(unassigned.project_id, null);
+    assert.deepEqual(env.service.projectGet({ id: p2.id }).task_ids, []);
   } finally {
     env.cleanup();
   }

@@ -445,6 +445,46 @@ export const MIGRATIONS: MigrationDefinition[] = [
       CREATE INDEX IF NOT EXISTS idx_mcp_sessions_cred ON mcp_sessions(credential_id, auth_method);
     `,
   },
+  {
+    version: 3,
+    name: '003_standard_tool_profile',
+    sql: `
+      -- Allow tool_profile='standard' while preserving all existing mcp_sessions rows
+      CREATE TABLE mcp_sessions_new (
+        session_id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        namespace_id TEXT NOT NULL,
+        user_id TEXT,
+        auth_method TEXT NOT NULL CHECK (auth_method IN ('oauth', 'api_key')),
+        credential_id TEXT NOT NULL,
+        client_id TEXT,
+        client_name TEXT,
+        client_version TEXT,
+        tool_profile TEXT NOT NULL DEFAULT 'full' CHECK (tool_profile IN ('core', 'standard', 'full')),
+        protocol_version TEXT,
+        request_count INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        last_seen_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        revoked_at TEXT,
+        FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE
+      );
+      INSERT INTO mcp_sessions_new (
+        session_id, workspace_id, namespace_id, user_id, auth_method, credential_id,
+        client_id, client_name, client_version, tool_profile, protocol_version,
+        request_count, created_at, last_seen_at, expires_at, revoked_at
+      )
+      SELECT
+        session_id, workspace_id, namespace_id, user_id, auth_method, credential_id,
+        client_id, client_name, client_version, tool_profile, protocol_version,
+        request_count, created_at, last_seen_at, expires_at, revoked_at
+      FROM mcp_sessions;
+      DROP TABLE mcp_sessions;
+      ALTER TABLE mcp_sessions_new RENAME TO mcp_sessions;
+      CREATE INDEX IF NOT EXISTS idx_mcp_sessions_ws ON mcp_sessions(workspace_id, revoked_at);
+      CREATE INDEX IF NOT EXISTS idx_mcp_sessions_cred ON mcp_sessions(credential_id, auth_method);
+    `,
+  },
 ];
 
 export function computeMigrationChecksum(sql: string): string {

@@ -25,12 +25,17 @@ import {
 import type { PcmService } from '../services/pcm-service.js';
 import { type PcmScope, hasRequiredScope } from './scopes.js';
 
+export interface ToolFilterOverrides {
+  extraTools?: readonly string[];
+  disabledTools?: readonly string[];
+}
+
 export interface McpToolDefinition {
   name: string;
   description: string;
   readOnlyHint: boolean;
   requiredScope: PcmScope;
-  core: boolean;
+  minProfile: ToolProfile;
   inputSchema: {
     type: 'object';
     properties: Record<string, unknown>;
@@ -53,7 +58,10 @@ const PAGINATION_PROPS = {
 
 /**
  * 30 concise, pcm_* namespaced tools (duplicate pcm_knowledge_navigation_get_update removed).
- * Exactly 8 tools are flagged `core: true` for low-token-overhead `?profile=core` usage.
+ * Tiers:
+ * - core (8 tools): daily context/task/memory essentials
+ * - standard (12 tools): core + pcm_project_create + pcm_memory_update/archive/forget
+ * - full (30 tools): all tools
  */
 export const PCM_TOOLS: McpToolDefinition[] = [
   // 1. Health
@@ -62,7 +70,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     description: 'Check PCM readiness, namespace, schema version, and record counts.',
     readOnlyHint: true,
     requiredScope: 'pcm:read',
-    core: true,
+    minProfile: 'core',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     handler: (service, args) => service.health(args),
   },
@@ -73,7 +81,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     description: 'Resume a task or project with a bounded bundle of spec, status, blockers, decisions, memories, artifacts, and receipts.',
     readOnlyHint: true,
     requiredScope: 'pcm:read',
-    core: true,
+    minProfile: 'core',
     inputSchema: {
       type: 'object',
       properties: {
@@ -96,7 +104,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     description: 'Get the user interaction preference profile for this workspace.',
     readOnlyHint: true,
     requiredScope: 'pcm:read',
-    core: false,
+    minProfile: 'full',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     handler: (service, args) => service.profileGet(args),
   },
@@ -105,7 +113,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     description: 'Update allowlisted interaction preferences with expected_version.',
     readOnlyHint: false,
     requiredScope: 'pcm:write',
-    core: false,
+    minProfile: 'full',
     inputSchema: {
       type: 'object',
       properties: {
@@ -132,7 +140,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     description: 'Save a durable memory (fact, assumption, model_claim, preference, or working_note). Rejects secrets.',
     readOnlyHint: false,
     requiredScope: 'pcm:write',
-    core: true,
+    minProfile: 'core',
     inputSchema: {
       type: 'object',
       properties: {
@@ -161,7 +169,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     description: 'Search saved memories by text, tag, type, scope, project, or task.',
     readOnlyHint: true,
     requiredScope: 'pcm:read',
-    core: true,
+    minProfile: 'core',
     inputSchema: {
       type: 'object',
       properties: {
@@ -185,7 +193,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     description: 'Update a memory record using expected_version.',
     readOnlyHint: false,
     requiredScope: 'pcm:write',
-    core: false,
+    minProfile: 'standard',
     inputSchema: {
       type: 'object',
       properties: {
@@ -212,7 +220,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     description: 'Soft-archive a memory record using expected_version.',
     readOnlyHint: false,
     requiredScope: 'pcm:write',
-    core: false,
+    minProfile: 'standard',
     inputSchema: {
       type: 'object',
       properties: {
@@ -230,7 +238,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     description: 'Permanently purge a memory from storage, index, idempotency cache, and receipts. Requires confirmation_phrase="PERMANENTLY_FORGET".',
     readOnlyHint: false,
     requiredScope: 'pcm:write',
-    core: false,
+    minProfile: 'standard',
     inputSchema: {
       type: 'object',
       properties: {
@@ -252,7 +260,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     description: 'Create a project grouping tasks and artifact references.',
     readOnlyHint: false,
     requiredScope: 'pcm:write',
-    core: false,
+    minProfile: 'standard',
     inputSchema: {
       type: 'object',
       properties: {
@@ -275,7 +283,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     description: 'Get a project with its linked task and artifact IDs.',
     readOnlyHint: true,
     requiredScope: 'pcm:read',
-    core: false,
+    minProfile: 'full',
     inputSchema: {
       type: 'object',
       properties: { id: { type: 'string' } },
@@ -289,7 +297,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     description: 'List projects in this workspace with optional status filter.',
     readOnlyHint: true,
     requiredScope: 'pcm:read',
-    core: true,
+    minProfile: 'core',
     inputSchema: {
       type: 'object',
       properties: {
@@ -305,7 +313,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     description: 'Update a project record using expected_version.',
     readOnlyHint: false,
     requiredScope: 'pcm:write',
-    core: false,
+    minProfile: 'full',
     inputSchema: {
       type: 'object',
       properties: {
@@ -331,7 +339,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     description: 'Create a Task Maxer task with confirmed_specification, constraints, blockers, and acceptance criteria.',
     readOnlyHint: false,
     requiredScope: 'pcm:write',
-    core: true,
+    minProfile: 'core',
     inputSchema: {
       type: 'object',
       properties: {
@@ -364,7 +372,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     description: 'Get a Task Maxer task by ID.',
     readOnlyHint: true,
     requiredScope: 'pcm:read',
-    core: false,
+    minProfile: 'full',
     inputSchema: {
       type: 'object',
       properties: { id: { type: 'string' } },
@@ -378,7 +386,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     description: 'List Task Maxer tasks with optional project, status, and priority filters.',
     readOnlyHint: true,
     requiredScope: 'pcm:read',
-    core: true,
+    minProfile: 'core',
     inputSchema: {
       type: 'object',
       properties: {
@@ -396,7 +404,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     description: 'Checkpoint/update a task with expected_version. Enforces transitions and protects unresolved blockers/questions/dependencies.',
     readOnlyHint: false,
     requiredScope: 'pcm:write',
-    core: true,
+    minProfile: 'core',
     inputSchema: {
       type: 'object',
       properties: {
@@ -433,7 +441,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     description: 'Record a structured decision with options and chosen_option without inventing scores.',
     readOnlyHint: false,
     requiredScope: 'pcm:write',
-    core: false,
+    minProfile: 'full',
     inputSchema: {
       type: 'object',
       properties: {
@@ -474,7 +482,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     description: 'List structured decisions for a task.',
     readOnlyHint: true,
     requiredScope: 'pcm:read',
-    core: false,
+    minProfile: 'full',
     inputSchema: {
       type: 'object',
       properties: { task_id: { type: 'string' }, ...PAGINATION_PROPS },
@@ -490,7 +498,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     description: 'Register artifact metadata with a validated relative path or passive external URI. Rejects traversal/symlinks.',
     readOnlyHint: false,
     requiredScope: 'pcm:write',
-    core: false,
+    minProfile: 'full',
     inputSchema: {
       type: 'object',
       properties: {
@@ -518,7 +526,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     description: 'List artifact metadata records for a task or project.',
     readOnlyHint: true,
     requiredScope: 'pcm:read',
-    core: false,
+    minProfile: 'full',
     inputSchema: {
       type: 'object',
       properties: { task_id: { type: 'string' }, project_id: { type: 'string' }, ...PAGINATION_PROPS },
@@ -533,7 +541,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     description: 'Append an immutable operational receipt.',
     readOnlyHint: false,
     requiredScope: 'pcm:write',
-    core: false,
+    minProfile: 'full',
     inputSchema: {
       type: 'object',
       properties: {
@@ -560,7 +568,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     description: 'Search immutable operational receipts.',
     readOnlyHint: true,
     requiredScope: 'pcm:read',
-    core: false,
+    minProfile: 'full',
     inputSchema: {
       type: 'object',
       properties: {
@@ -583,7 +591,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     description: 'Append a runtime route record keeping status, confidence, probability, and suitability distinct.',
     readOnlyHint: false,
     requiredScope: 'pcm:write',
-    core: false,
+    minProfile: 'full',
     inputSchema: {
       type: 'object',
       properties: {
@@ -609,7 +617,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     description: 'List runtime route records for a task.',
     readOnlyHint: true,
     requiredScope: 'pcm:read',
-    core: false,
+    minProfile: 'full',
     inputSchema: {
       type: 'object',
       properties: {
@@ -629,7 +637,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     description: 'Record a supplied runtime capability observation (PCM never probes hardware).',
     readOnlyHint: false,
     requiredScope: 'pcm:write',
-    core: false,
+    minProfile: 'full',
     inputSchema: {
       type: 'object',
       properties: {
@@ -654,7 +662,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     description: 'Retrieve supplied capability observations with freshness/staleness flags.',
     readOnlyHint: true,
     requiredScope: 'pcm:read',
-    core: false,
+    minProfile: 'full',
     inputSchema: {
       type: 'object',
       properties: {
@@ -675,7 +683,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     description: 'Get task-scoped domain/subject/concept pointers and unresolved items.',
     readOnlyHint: true,
     requiredScope: 'pcm:read',
-    core: false,
+    minProfile: 'full',
     inputSchema: {
       type: 'object',
       properties: { task_id: { type: 'string' } },
@@ -689,7 +697,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     description: 'Create (expected_version=0) or update task-scoped knowledge navigation pointers.',
     readOnlyHint: false,
     requiredScope: 'pcm:write',
-    core: false,
+    minProfile: 'full',
     inputSchema: {
       type: 'object',
       properties: {
@@ -716,7 +724,7 @@ export const PCM_TOOLS: McpToolDefinition[] = [
     description: 'Export a consistent, redacted, namespace-scoped JSON snapshot using SQLite online backup.',
     readOnlyHint: false,
     requiredScope: 'pcm:write',
-    core: false,
+    minProfile: 'full',
     inputSchema: {
       type: 'object',
       properties: {
@@ -728,15 +736,41 @@ export const PCM_TOOLS: McpToolDefinition[] = [
   },
 ];
 
-export function getToolsForProfile(profile: ToolProfile): McpToolDefinition[] {
-  return profile === 'core' ? PCM_TOOLS.filter((t) => t.core) : PCM_TOOLS;
+const PROFILE_RANK: Record<ToolProfile, number> = {
+  core: 0,
+  standard: 1,
+  full: 2,
+};
+
+function normalizeToolSet(list?: readonly string[]): Set<string> {
+  if (!list || list.length === 0) return new Set();
+  return new Set(list.map((s) => s.trim().toLowerCase()).filter((s) => s.length > 0));
+}
+
+export function getToolsForProfile(
+  profile: ToolProfile,
+  overrides?: ToolFilterOverrides
+): McpToolDefinition[] {
+  const rank = PROFILE_RANK[profile] ?? PROFILE_RANK.full;
+  const extra = normalizeToolSet(overrides?.extraTools);
+  const disabled = normalizeToolSet(overrides?.disabledTools);
+
+  return PCM_TOOLS.filter((tool) => {
+    if (disabled.has(tool.name)) return false;
+    return PROFILE_RANK[tool.minProfile] <= rank || extra.has(tool.name);
+  });
 }
 
 export async function executeToolCall(
   service: PcmService,
   toolName: string,
   rawArgs: unknown,
-  options?: { profile?: ToolProfile; grantedScopes?: readonly string[] }
+  options?: {
+    profile?: ToolProfile;
+    extraTools?: readonly string[];
+    disabledTools?: readonly string[];
+    grantedScopes?: readonly string[];
+  }
 ): Promise<{
   isError: boolean;
   content: Array<{ type: 'text'; text: string }>;
@@ -751,13 +785,34 @@ export async function executeToolCall(
     return { isError: true, content: [{ type: 'text', text: JSON.stringify(errPayload) }] };
   }
 
-  if (options?.profile === 'core' && !tool.core) {
+  const effectiveProfile = options?.profile ?? service.config.toolProfile;
+  const effectiveExtra = options?.extraTools ?? service.config.extraTools;
+  const effectiveDisabled = options?.disabledTools ?? service.config.disabledTools;
+  const disabledSet = normalizeToolSet(effectiveDisabled);
+
+  if (disabledSet.has(tool.name)) {
     const errPayload = {
       ok: false,
       tool: toolName,
       error: {
         code: 'INVALID_INPUT',
-        message: `Tool "${toolName}" is not exposed under profile=core. Reconnect with ?profile=full or set PCM_TOOL_PROFILE=full.`,
+        message: `Tool "${toolName}" is disabled by PCM_DISABLED_TOOLS.`,
+      },
+    };
+    return { isError: true, content: [{ type: 'text', text: JSON.stringify(errPayload) }] };
+  }
+
+  const allowed = getToolsForProfile(effectiveProfile, {
+    extraTools: effectiveExtra,
+    disabledTools: effectiveDisabled,
+  });
+  if (!allowed.some((t) => t.name === tool.name)) {
+    const errPayload = {
+      ok: false,
+      tool: toolName,
+      error: {
+        code: 'INVALID_INPUT',
+        message: `Tool "${toolName}" is not exposed under profile=${effectiveProfile}. Reconnect with ?profile=standard or ?profile=full, or add it via PCM_EXTRA_TOOLS.`,
       },
     };
     return { isError: true, content: [{ type: 'text', text: JSON.stringify(errPayload) }] };

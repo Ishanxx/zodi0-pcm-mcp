@@ -64,6 +64,7 @@ const RECOGNIZED_HOST_SUFFIXES = [
   'chat.openai.com',
   'grok.com',
   'x.ai',
+  'gemini.google.com',
 ];
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
