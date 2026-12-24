@@ -214,7 +214,7 @@ function unauthorizedWithMetadata(
     mcpPath === '/api/mcp'
       ? '/.well-known/oauth-protected-resource/api/mcp'
       : '/.well-known/oauth-protected-resource/mcp';
-  const parts = ['Bearer realm="zyrog2i-pcm"', `resource_metadata="${origin}${metadataPath}"`];
+  const parts = ['Bearer realm="zodi0-pcm"', `resource_metadata="${origin}${metadataPath}"`];
   if (options?.error) parts.push(`error="${options.error}"`);
   if (options?.description) parts.push(`error_description="${options.description.replace(/"/g, "'")}"`);
   return jsonResponse(
@@ -454,7 +454,7 @@ export class PcmDurableObject extends DurableObject<CloudflareEnv> {
         authorization_servers: [config.oidcIssuer ?? origin],
         scopes_supported: [...SUPPORTED_SCOPES],
         bearer_methods_supported: ['header'],
-        resource_name: 'ZyroG2i PCM Deployment MCP',
+        resource_name: 'Zodi0 PCM MCP',
       });
     }
 
@@ -1138,7 +1138,7 @@ export class PcmDurableObject extends DurableObject<CloudflareEnv> {
         const ok = Boolean(schema && schema.foreign_keys_enabled && schema.is_up_to_date);
         const body = {
           status: ok ? 'ready' : 'unavailable',
-          service: 'zyrog2i-pcm-deployment-mcp',
+          service: 'zodi0-pcm-mcp',
           runtime: 'cloudflare-workers-durable-object-sqlite',
           version: '3.0.0',
           schema_version: schema?.current_version ?? 0,

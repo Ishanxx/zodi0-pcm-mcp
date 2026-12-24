@@ -93,7 +93,7 @@ export function createIsolatedTestEnv(
 
 export const SYNTHETIC_FIXTURES = {
   projectAlpha: {
-    name: 'ZyroG2i Xlyo Runtime Core',
+    name: 'Zodi0 Runtime Core',
     description: 'Compact runtime stack and Task Maxer deployment verification project',
     objectives: ['Persist authoritative operational state across restarts', 'Provide bounded context bundles'],
     constraints: ['Durable SQLite WAL persistence', 'Strict tenant isolation'],

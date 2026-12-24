@@ -155,7 +155,7 @@ export function sendUnauthorizedWithMetadata(
       ? '/.well-known/oauth-protected-resource/api/mcp'
       : '/.well-known/oauth-protected-resource/mcp';
   const parts = [
-    'Bearer realm="zyrog2i-pcm"',
+    'Bearer realm="zodi0-pcm"',
     `resource_metadata="${origin}${metadataPath}"`,
   ];
   if (options?.error) {

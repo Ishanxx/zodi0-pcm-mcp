@@ -85,7 +85,7 @@ test('DoSqliteDriver runs migrations, reports exact SQLite changes(), and enforc
     try {
       const config = loadConfig({
         transport: 'http',
-        publicUrl: 'https://zyrog2i-pcm.task-maxer-pcm.workers.dev',
+        publicUrl: 'https://zodi0-pcm-mcp.task-maxer-pcm.workers.dev',
         dataDir: tmpDir,
         namespace: 'cf-test',
         adminEmail: 'admin@example.com',

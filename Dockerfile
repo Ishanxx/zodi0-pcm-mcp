@@ -1,4 +1,4 @@
-# Multi-stage production build for ZyroG2i PCM Deployment MCP (Node 22 + built-in node:sqlite)
+# Multi-stage production build for Zodi0 PCM MCP (Node 22 + built-in node:sqlite)
 # Zero native C++ build dependencies required.
 
 FROM node:22-slim AS builder

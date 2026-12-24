@@ -58,4 +58,4 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Build production Docker image
-        run: docker build -t zyrog2i-pcm-mcp:ci .
+        run: docker build -t zodi0-pcm-mcp:ci .

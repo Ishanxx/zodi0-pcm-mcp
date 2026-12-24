@@ -67,7 +67,7 @@ export function createPcmHttpServer(configOverrides?: Partial<PcmConfig>): PcmHt
         const ok = Boolean(schema && schema.foreign_keys_enabled && schema.is_up_to_date);
         sendJson(res, ok ? 200 : 503, {
           status: ok ? 'ready' : 'unavailable',
-          service: 'zyrog2i-pcm-deployment-mcp',
+          service: 'zodi0-pcm-mcp',
           version: '3.0.0',
           schema_version: schema?.current_version ?? 0,
           tool_profile: config.toolProfile,

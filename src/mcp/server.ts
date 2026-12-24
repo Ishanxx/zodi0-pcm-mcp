@@ -29,7 +29,7 @@ export function createMcpProtocolServer(
 
   const server = new Server(
     {
-      name: 'zyrog2i-pcm-deployment-mcp',
+      name: 'zodi0-pcm-mcp',
       version: '3.0.0',
     },
     {

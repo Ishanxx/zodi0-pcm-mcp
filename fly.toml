@@ -1,7 +1,7 @@
 # Optional secondary deployment manifest for Fly.io (Railway is primary; see railway.json).
 # Before deploying: fly apps create <your-app> && fly volumes create pcm_data --size 1 --region sin
 
-app = "zyrog2i-pcm-mcp"
+app = "zodi0-pcm-mcp"
 primary_region = "sin"
 
 [build]

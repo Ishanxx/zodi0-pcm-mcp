@@ -474,7 +474,7 @@ export class PcmService {
 
     return {
       status: 'ready',
-      service: 'zyrog2i-pcm-deployment-mcp',
+      service: 'zodi0-pcm-mcp',
       version: '3.0.0',
       namespace: this.namespace,
       timestamp: this.nowIso(),
@@ -3963,7 +3963,7 @@ export class PcmService {
       const dataChecksum = crypto.createHash('sha256').update(canonicalizeJson(redactedData), 'utf8').digest('hex');
 
       const manifest = {
-        format: 'ZyroG2i_PCM_Namespace_Snapshot',
+        format: 'Zodi0_PCM_Namespace_Snapshot',
         format_version: '3.0.0',
         schema_version: schemaStatus.current_version,
         sqlite_version: schemaStatus.sqlite_version,

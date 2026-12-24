@@ -143,7 +143,7 @@ export function loadConfig(overrides?: Partial<PcmConfig> & { env?: NodeJS.Proce
   const extraTools = normalizeToolList(overrides?.extraTools ?? parseCsvList(env.PCM_EXTRA_TOOLS));
   const disabledTools = normalizeToolList(overrides?.disabledTools ?? parseCsvList(env.PCM_DISABLED_TOOLS));
 
-  const defaultDataDir = path.join(os.homedir(), '.local', 'share', 'zyrog2i-pcm');
+  const defaultDataDir = path.join(os.homedir(), '.local', 'share', 'zodi0-pcm');
   const rawDataDir = overrides?.dataDir ?? env.PCM_DATA_DIR ?? defaultDataDir;
   const dataDir = path.resolve(rawDataDir);
 

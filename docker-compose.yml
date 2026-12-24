@@ -1,9 +1,9 @@
 services:
-  zyrog2i-pcm:
+  zodi0-pcm:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: zyrog2i-pcm-mcp
+    container_name: zodi0-pcm-mcp
     restart: unless-stopped
     ports:
       - "${PORT:-8080}:8080"

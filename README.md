@@ -1,6 +1,6 @@
-# ZyroG²i PCM — Deployment MCP Server (v3)
+# Zodi0 PCM — MCP Server (v3)
 
-A production-oriented, self-hosted **Model Context Protocol (MCP)** server implementing **ZyroG²i Persistent Context Manager (PCM)** and **Task Maxer**: durable task/project state, structured decisions, memories, artifacts, runtime routes, capability observations, knowledge navigation, and bounded context bundles that survive conversations, model swaps, process restarts, and serverless sleep/wake cycles.
+A production-oriented, self-hosted **Model Context Protocol (MCP)** server implementing **Zodi0 Persistent Context Manager (PCM)** and **Task Maxer**: durable task/project state, structured decisions, memories, artifacts, runtime routes, capability observations, knowledge navigation, and bounded context bundles that survive conversations, model swaps, process restarts, and serverless sleep/wake cycles.
 
 ## Key Capabilities
 
@@ -15,7 +15,7 @@ A production-oriented, self-hosted **Model Context Protocol (MCP)** server imple
 
 ## Connect Your AI App
 
-Replace `https://YOUR-DOMAIN` with your deployed HTTPS URL (e.g. `https://zyrog2i-pcm-production.up.railway.app`).
+Replace `https://YOUR-DOMAIN` with your deployed HTTPS URL (e.g. `https://zodi0-pcm-mcp.task-maxer-pcm.workers.dev`).
 
 - **Core profile (8 tools, lowest token overhead):** `https://YOUR-DOMAIN/api/mcp?profile=core`
 - **Standard profile (14 tools, recommended daily driver):** `https://YOUR-DOMAIN/api/mcp?profile=standard`
@@ -42,7 +42,7 @@ Replace `https://YOUR-DOMAIN` with your deployed HTTPS URL (e.g. `https://zyrog2
 
 ### Claude Code
 ```bash
-claude mcp add --transport http zyrog2i-pcm https://YOUR-DOMAIN/api/mcp?profile=standard
+claude mcp add --transport http zodi0-pcm https://YOUR-DOMAIN/api/mcp?profile=standard
 ```
 Then run `/mcp` inside Claude Code to sign in via OAuth.
 
@@ -53,7 +53,7 @@ Then run `/mcp` inside Claude Code to sign in via OAuth.
 ```json
 {
   "mcpServers": {
-    "zyrog2i-pcm": {
+    "zodi0-pcm": {
       "url": "https://YOUR-DOMAIN/api/mcp?profile=standard",
       "headers": {
         "Authorization": "Bearer pcm_live_YOUR_KEY"
@@ -126,7 +126,7 @@ Example: `PCM_TOOL_PROFILE=core` + `PCM_EXTRA_TOOLS=pcm_project_create,pcm_memor
 No local CLI required—everything works directly from your mobile or desktop browser:
 
 1. Push this repository to GitHub (the included [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs install, `tsc --noEmit`, `npm run build`, `npm test`, and Docker build on every push).
-2. Open [railway.app](https://railway.app) → **New Project → Deploy from GitHub repo** → pick `Zyrix007/zyrog2i-pcm-deployment-mcp-`. Railway automatically detects [`railway.json`](railway.json) and [`Dockerfile`](Dockerfile) (with `sleepApplication: true`, `healthcheckPath: "/healthz"`, and single-replica SQLite safety).
+2. Open [railway.app](https://railway.app) → **New Project → Deploy from GitHub repo** → pick your fork (e.g. `Ishanxx/zyrog2i-pcm-deployment-mcp`). Railway automatically detects [`railway.json`](railway.json) and [`Dockerfile`](Dockerfile) (with `sleepApplication: true`, `healthcheckPath: "/healthz"`, and single-replica SQLite safety).
 3. In your Railway service → **Volumes** → **Add Volume** → Mount Path: **`/data`**.
 4. In **Settings → Networking** → click **Generate Domain** (copy your `https://....up.railway.app` URL).
 5. In **Variables**, add:
@@ -162,8 +162,8 @@ cf deploy
 ```
 
 Then set `PCM_ADMIN_PASSWORD` as a Worker secret (never commit it):
-- In the Cloudflare Dashboard: **Workers & Pages → `zyrog2i-pcm-deployment-mcp` → Settings → Variables and Secrets → Add secret** (`PCM_ADMIN_PASSWORD`).
-- Or via CLI: `npx wrangler secret put PCM_ADMIN_PASSWORD --name zyrog2i-pcm-deployment-mcp`.
+- In the Cloudflare Dashboard: **Workers & Pages → `zodi0-pcm-mcp` → Settings → Variables and Secrets → Add secret** (`PCM_ADMIN_PASSWORD`).
+- Or via CLI: `npx wrangler secret put PCM_ADMIN_PASSWORD --name zodi0-pcm-mcp`.
 
 > **Note:** Local filesystem snapshot export (`pcm_snapshot_export`) is unavailable on Cloudflare Workers; use `pcm_context_bundle_get` with `include_all_project_entities: true` for portable full-project audits.
 

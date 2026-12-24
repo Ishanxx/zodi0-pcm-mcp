@@ -77,7 +77,7 @@ export const CONNECT_PORTAL_JS = String.raw`(function () {
     var summaryEl = $('profileSummary');
 
     if (mcpUrlEl) mcpUrlEl.textContent = url;
-    if (claudeCmdEl) claudeCmdEl.textContent = 'claude mcp add --transport http zyrog2i-pcm ' + url;
+    if (claudeCmdEl) claudeCmdEl.textContent = 'claude mcp add --transport http zodi0-pcm ' + url;
     if (curlEl) {
       curlEl.textContent =
         'curl -X POST ' +
@@ -551,7 +551,7 @@ export function renderConnectPortalHtml(config: PcmConfig): string {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>MCP — ZyroG²i PCM</title>
+<title>MCP — Zodi0 PCM</title>
 <style>
   :root{
     --bg:#0e1033;--bg2:#141748;--card:rgba(30,34,82,.78);--box:rgba(13,15,43,.72);
@@ -656,7 +656,7 @@ export function renderConnectPortalHtml(config: PcmConfig): string {
 >
   <header>
     <div class="brand">
-      <div>MCP<small>ZyroG²i PCM</small></div>
+      <div>MCP<small>Zodi0 PCM</small></div>
     </div>
     <button id="authToggleBtn" class="auth-btn" type="button">Sign in</button>
   </header>
@@ -701,7 +701,7 @@ export function renderConnectPortalHtml(config: PcmConfig): string {
     <div class="client">
       <strong>Claude Code</strong>
       <div class="copy-box copy-box-tight">
-        <code id="claudeCmd">claude mcp add --transport http zyrog2i-pcm ${escapeHtml(initialUrl)}</code>
+        <code id="claudeCmd">claude mcp add --transport http zodi0-pcm ${escapeHtml(initialUrl)}</code>
         <button class="copy-btn" type="button" data-copy="claudeCmd">Copy</button>
       </div>
       <span>Then type <code>/mcp</code> in Claude Code to sign in.</span>
@@ -754,7 +754,7 @@ export function renderConnectPortalHtml(config: PcmConfig): string {
 
 <div id="loginModal" class="modal-bg hidden" role="dialog" aria-modal="true" aria-labelledby="loginTitle">
   <form id="loginForm" class="modal" novalidate>
-    <h2 id="loginTitle">Sign in to ZyroG²i PCM</h2>
+    <h2 id="loginTitle">Sign in to Zodi0 PCM</h2>
     <p class="muted modal-lead">Use your PCM admin credentials to manage API keys and connected sessions.</p>
     <div class="field"><label for="loginEmail">Email</label><input id="loginEmail" name="email" type="email" required autocomplete="username" autocapitalize="none" spellcheck="false" /></div>
     <div class="field"><label for="loginPassword">Password</label><input id="loginPassword" name="password" type="password" required autocomplete="current-password" /></div>

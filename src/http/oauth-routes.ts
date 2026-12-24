@@ -67,7 +67,7 @@ export function renderConsentPage(params: {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Authorize ${escapeHtml(params.clientName)} — ZyroG²i PCM</title>
+<title>Authorize ${escapeHtml(params.clientName)} — Zodi0 PCM</title>
 <style>
   :root{--bg:#0d102b;--card:#1a1e44;--line:#2d346b;--text:#f2f4ff;--muted:#a4abd6;--accent:#6b8cff;--ok:#4ade80;--warn:#fbbf24;--err:#f87171}
   *{box-sizing:border-box}body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;background:radial-gradient(circle at top,#1d2356,var(--bg));color:var(--text);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
@@ -90,7 +90,7 @@ export function renderConsentPage(params: {
 <body>
   <main class="card">
     <h1>Connect ${escapeHtml(params.clientName)}</h1>
-    <p class="sub">Sign in and approve access to your ZyroG²i PCM workspace.</p>
+    <p class="sub">Sign in and approve access to your Zodi0 PCM workspace.</p>
     ${unrecognizedWarning}
     ${errorBanner}
     <ul>${scopeItems}</ul>
@@ -151,7 +151,7 @@ export async function handleOAuthRoute(
       authorization_servers: [config.oidcIssuer ?? origin],
       scopes_supported: [...SUPPORTED_SCOPES],
       bearer_methods_supported: ['header'],
-      resource_name: 'ZyroG2i PCM Deployment MCP',
+      resource_name: 'Zodi0 PCM MCP',
     });
     return true;
   }
