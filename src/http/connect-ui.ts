@@ -13,9 +13,9 @@ export const CONNECT_PORTAL_JS = String.raw`(function () {
     full: configEl.getAttribute('data-full-url') || '',
   };
   var PROFILE_SUMMARIES = {
-    core: 'Core: health, context bundle, project list, task list/create/update, memory create/search.',
-    standard: 'Standard: Core + project create/merge/batch update + memory update/archive/forget.',
-    full: 'Full: all PCM tools including decisions, artifacts, receipts, routes, capabilities, knowledge nav, and snapshot export.',
+    core: 'Health, context bundle, project list, task list/create/update, memory create/search.',
+    standard: 'Core plus project create/merge/batch update and memory update/archive/forget.',
+    full: 'All PCM tools including decisions, artifacts, receipts, routes, capabilities, knowledge nav, and snapshot export.',
   };
 
   var csrfToken = null;
@@ -88,7 +88,9 @@ export const CONNECT_PORTAL_JS = String.raw`(function () {
 
     var pills = document.querySelectorAll('.pill[data-profile]');
     for (var i = 0; i < pills.length; i++) {
-      pills[i].classList.toggle('active', pills[i].getAttribute('data-profile') === normalized);
+      var isActive = pills[i].getAttribute('data-profile') === normalized;
+      pills[i].classList.toggle('active', isActive);
+      pills[i].setAttribute('aria-pressed', isActive ? 'true' : 'false');
     }
   }
 
@@ -110,6 +112,18 @@ export const CONNECT_PORTAL_JS = String.raw`(function () {
     return ok;
   }
 
+  function setSessionCountBadge(text) {
+    var badgeEl = $('sessionCountBadge');
+    if (!badgeEl) return;
+    if (text === null || text === undefined || text === '') {
+      badgeEl.classList.add('hidden');
+      badgeEl.textContent = '';
+      return;
+    }
+    badgeEl.textContent = String(text);
+    badgeEl.classList.remove('hidden');
+  }
+
   function renderAuthState(isAuth) {
     signedIn = isAuth;
     var toggleBtn = $('authToggleBtn');
@@ -118,12 +132,13 @@ export const CONNECT_PORTAL_JS = String.raw`(function () {
     if (toggleBtn) toggleBtn.textContent = isAuth ? 'Sign out' : 'Sign in';
     if (signedOutEl) signedOutEl.classList.toggle('hidden', isAuth);
     if (formEl) formEl.classList.toggle('hidden', !isAuth);
+    if (!isAuth) setSessionCountBadge(null);
   }
 
   function renderSignedOutConnected(message) {
     var listEl = $('connectedList');
     if (!listEl) return;
-    listEl.className = 'muted';
+    listEl.className = 'empty-state';
     listEl.innerHTML =
       esc(message || 'Sign in to inspect and revoke connected clients, API keys, and active MCP sessions.') +
       ' <button type="button" class="link-btn" data-open-login="true">Sign in</button>';
@@ -148,7 +163,7 @@ export const CONNECT_PORTAL_JS = String.raw`(function () {
       errEl.classList.add('hidden');
     }
     if (listEl) {
-      listEl.className = 'muted';
+      listEl.className = 'empty-state';
       listEl.innerHTML = '<span class="spinner" aria-hidden="true"></span>Checking session…';
     }
 
@@ -193,7 +208,7 @@ export const CONNECT_PORTAL_JS = String.raw`(function () {
           return;
         }
         if (listEl) {
-          listEl.className = 'err';
+          listEl.className = 'alert alert-error';
           listEl.textContent = 'Failed to load connected sessions (HTTP ' + res.status + ').';
         }
         return;
@@ -214,7 +229,7 @@ export const CONNECT_PORTAL_JS = String.raw`(function () {
           badge: 'OAuth',
           detail:
             c.user_email +
-            ' · scopes: ' +
+            ' · ' +
             (c.scopes || []).join(' ') +
             (c.active_mcp_sessions ? ' · ' + c.active_mcp_sessions + ' session(s)' : ''),
         });
@@ -228,7 +243,7 @@ export const CONNECT_PORTAL_JS = String.raw`(function () {
           badge: k.is_bootstrap ? 'Env Key' : 'API Key',
           detail:
             k.key_prefix +
-            '… · scopes: ' +
+            '… · ' +
             (k.scopes || []).join(' ') +
             (k.last_used_at ? ' · used ' + k.last_used_at : ''),
         });
@@ -244,23 +259,26 @@ export const CONNECT_PORTAL_JS = String.raw`(function () {
         });
       }
 
+      setSessionCountBadge(items.length);
+
       if (!listEl) return;
       if (items.length === 0) {
-        listEl.className = 'muted';
-        listEl.textContent = 'Nothing connected yet.';
+        listEl.className = 'empty-state';
+        listEl.textContent = 'No active connections yet.';
         return;
       }
 
-      listEl.className = '';
+      listEl.className = 'session-list';
       listEl.innerHTML = items
         .map(function (it) {
           return (
             '<div class="session-item">' +
-            '<div class="session-meta"><strong>' +
+            '<div class="session-meta">' +
+            '<div class="session-title"><strong>' +
             esc(it.title) +
-            '<span class="badge">' +
+            '</strong><span class="badge">' +
             esc(it.badge) +
-            '</span></strong>' +
+            '</span></div>' +
             '<small>' +
             esc(it.detail) +
             '</small></div>' +
@@ -345,8 +363,10 @@ export const CONNECT_PORTAL_JS = String.raw`(function () {
         copied = fallbackCopyText(text);
       }
       btn.textContent = copied ? 'Copied' : 'Select & copy';
+      btn.classList.toggle('copied', copied);
       setTimeout(function () {
         btn.textContent = prev;
+        btn.classList.remove('copied');
       }, 1400);
     });
   }
@@ -484,7 +504,32 @@ export const CONNECT_PORTAL_JS = String.raw`(function () {
         if (revealEl) {
           revealEl.classList.remove('hidden');
           revealEl.innerHTML =
-            '<strong>Copy this key now (shown once):</strong><br/><code>' + esc(data.raw_key) + '</code>';
+            '<strong>Copy this key now (shown once)</strong><div class="reveal-row"><code id="revealedKey">' +
+            esc(data.raw_key) +
+            '</code><button type="button" class="copy-btn" data-copy-reveal="true">Copy</button></div>';
+          var copyRev = revealEl.querySelector('[data-copy-reveal]');
+          if (copyRev) {
+            copyRev.addEventListener('click', async function () {
+              var kText = data.raw_key || '';
+              var ok = false;
+              try {
+                if (navigator.clipboard && navigator.clipboard.writeText) {
+                  await navigator.clipboard.writeText(kText);
+                  ok = true;
+                } else {
+                  ok = fallbackCopyText(kText);
+                }
+              } catch (_e) {
+                ok = fallbackCopyText(kText);
+              }
+              copyRev.textContent = ok ? 'Copied' : 'Select & copy';
+              copyRev.classList.toggle('copied', ok);
+              setTimeout(function () {
+                copyRev.textContent = 'Copy';
+                copyRev.classList.remove('copied');
+              }, 1400);
+            });
+          }
         }
         $('keyLabel').value = '';
         await loadSessions();
@@ -524,10 +569,10 @@ export function renderConnectPortalHtml(config: PcmConfig): string {
     defaultProfile === 'core' ? coreUrl : defaultProfile === 'standard' ? standardUrl : fullUrl;
   const initialSummary =
     defaultProfile === 'core'
-      ? 'Core: health, context bundle, project list, task list/create/update, memory create/search.'
+      ? 'Health, context bundle, project list, task list/create/update, memory create/search.'
       : defaultProfile === 'standard'
-        ? 'Standard: Core + project create/merge/batch update + memory update/archive/forget.'
-        : 'Full: all PCM tools including decisions, artifacts, receipts, routes, capabilities, knowledge nav, and snapshot export.';
+        ? 'Core plus project create/merge/batch update and memory update/archive/forget.'
+        : 'All PCM tools including decisions, artifacts, receipts, routes, capabilities, knowledge nav, and snapshot export.';
 
   const overridesNoteParts: string[] = [];
   if (config.extraTools.length > 0) {
@@ -538,7 +583,7 @@ export function renderConnectPortalHtml(config: PcmConfig): string {
   }
   const overridesBanner =
     overridesNoteParts.length > 0
-      ? `<p class="note">Active env overrides: <code>${escapeHtml(overridesNoteParts.join(' · '))}</code></p>`
+      ? `<p class="override-note">Overrides: <code>${escapeHtml(overridesNoteParts.join(' · '))}</code></p>`
       : '';
 
   const capsHtml = AGENT_CAPABILITY_SUMMARY.map(
@@ -554,94 +599,285 @@ export function renderConnectPortalHtml(config: PcmConfig): string {
 <title>MCP — Zodi0 PCM</title>
 <style>
   :root{
-    --bg:#0e1033;--bg2:#141748;--card:rgba(30,34,82,.78);--box:rgba(13,15,43,.72);
-    --line:rgba(130,145,255,.18);--text:#f4f5ff;--muted:#a8aed8;--accent:#7c97ff;
-    --accent2:#2a357d;--ok:#4ade80;--danger:#f87171;--warn:#fbbf24;
+    color-scheme:light dark;
+    --bg:#fafafa;--surface:#ffffff;--subtle:#f4f4f5;--subtle-hover:#e4e4e7;
+    --line:#e4e4e7;--line-strong:#d4d4d8;
+    --text:#09090b;--text-secondary:#52525b;--muted:#71717a;
+    --primary:#18181b;--primary-ink:#fafafa;--primary-hover:#27272a;
+    --ok:#059669;--ok-bg:#ecfdf5;--ok-line:#a7f3d0;
+    --danger:#dc2626;--danger-bg:#fef2f2;--danger-line:#fecaca;
+    --shadow:0 1px 2px rgba(9,9,11,.04),0 4px 16px rgba(9,9,11,.03);
+    --modal-shadow:0 24px 64px rgba(9,9,11,.18);
+    --overlay:rgba(9,9,11,.42);
+    --radius:14px;--radius-sm:9px;
+  }
+  @media (prefers-color-scheme: dark){
+    :root{
+      --bg:#09090b;--surface:#111113;--subtle:#18181b;--subtle-hover:#27272a;
+      --line:#27272a;--line-strong:#3f3f46;
+      --text:#fafafa;--text-secondary:#a1a1aa;--muted:#71717a;
+      --primary:#fafafa;--primary-ink:#09090b;--primary-hover:#e4e4e7;
+      --ok:#34d399;--ok-bg:rgba(16,185,129,.1);--ok-line:rgba(52,211,153,.28);
+      --danger:#f87171;--danger-bg:rgba(239,68,68,.1);--danger-line:rgba(248,113,113,.28);
+      --shadow:0 1px 2px rgba(0,0,0,.35);
+      --modal-shadow:0 24px 64px rgba(0,0,0,.65);
+      --overlay:rgba(0,0,0,.68);
+    }
   }
   *{box-sizing:border-box}
   body{
-    margin:0;min-height:100vh;color:var(--text);
-    background:radial-gradient(ellipse at 20% 0%,#262d73 0%,var(--bg2) 38%,var(--bg) 100%);
-    font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Inter,sans-serif;
-    padding:18px 14px 48px;
+    margin:0;min-height:100vh;background:var(--bg);color:var(--text);
+    font:14.5px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Inter,Helvetica,Arial,sans-serif;
+    -webkit-font-smoothing:antialiased;padding:24px 16px 64px;
   }
-  .wrap{max-width:560px;margin:0 auto}
-  header{display:flex;align-items:center;justify-content:space-between;margin-bottom:18px;padding:4px 2px}
-  .brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:20px;letter-spacing:.2px}
-  .brand small{display:block;font-weight:500;font-size:12px;color:var(--muted)}
-  .auth-btn{background:var(--accent2);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:8px 13px;font-size:13px;font-weight:600;cursor:pointer}
-  .auth-btn:disabled{opacity:.65;cursor:not-allowed}
-  .link-btn{background:none;border:none;color:var(--accent);font:inherit;font-weight:600;padding:0;cursor:pointer;text-decoration:underline}
-  .card{
-    background:var(--card);border:1px solid var(--line);border-radius:18px;
-    padding:20px;margin-bottom:14px;backdrop-filter:blur(10px);
-    box-shadow:0 12px 32px rgba(0,0,0,.28);
+  .wrap{max-width:600px;margin:0 auto}
+
+  /* Header */
+  header{
+    display:flex;align-items:center;justify-content:space-between;gap:12px;
+    padding:4px 0 22px;border-bottom:1px solid var(--line);margin-bottom:20px;
   }
-  h2{margin:0 0 6px;font-size:17px;font-weight:650}
-  .lead{margin:0 0 14px;color:var(--muted);font-size:14px}
-  .profile-row{display:flex;gap:8px;margin-bottom:8px;flex-wrap:wrap}
+  .brand{display:flex;align-items:center;gap:10px;min-width:0}
+  .mark{
+    width:30px;height:30px;border-radius:8px;flex-shrink:0;
+    background:var(--primary);color:var(--primary-ink);
+    display:flex;align-items:center;justify-content:center;
+    font-weight:700;font-size:13px;letter-spacing:-.04em;
+  }
+  .brand-text{display:flex;flex-direction:column;min-width:0}
+  .brand-title{font-weight:650;font-size:15px;letter-spacing:-.015em;line-height:1.2}
+  .brand-sub{font-size:12px;color:var(--muted);line-height:1.25;margin-top:2px}
+  .header-actions{display:flex;align-items:center;gap:8px;flex-shrink:0}
+  .status-pill{
+    display:inline-flex;align-items:center;gap:6px;
+    padding:4px 9px;border-radius:999px;font-size:11.5px;font-weight:500;
+    color:var(--text-secondary);background:var(--surface);border:1px solid var(--line);
+  }
+  .status-dot{width:6px;height:6px;border-radius:50%;background:var(--ok)}
+
+  /* Buttons */
+  .btn-secondary{
+    background:var(--surface);color:var(--text);border:1px solid var(--line);
+    border-radius:var(--radius-sm);padding:7px 12px;font:500 13px/1 inherit;
+    cursor:pointer;transition:background .15s,border-color .15s;
+  }
+  .btn-secondary:hover{background:var(--subtle);border-color:var(--line-strong)}
+  .btn-secondary:disabled{opacity:.55;cursor:not-allowed}
+  .btn-primary{
+    width:100%;margin-top:14px;padding:10px 14px;border-radius:var(--radius-sm);
+    border:none;background:var(--primary);color:var(--primary-ink);
+    font:600 13.5px/1.2 inherit;cursor:pointer;transition:background .15s;
+  }
+  .btn-primary:hover{background:var(--primary-hover)}
+  .btn-primary:disabled{opacity:.55;cursor:not-allowed}
+  .link-btn{
+    background:none;border:none;color:var(--text);font:inherit;font-weight:550;
+    padding:0;cursor:pointer;text-decoration:underline;text-underline-offset:3px;
+    text-decoration-color:var(--line-strong);
+  }
+  .link-btn:hover{text-decoration-color:var(--text)}
+
+  /* Cards & Accordions */
+  .panel{
+    background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);
+    padding:20px;margin-bottom:12px;box-shadow:var(--shadow);
+  }
+  .panel-header{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:4px}
+  h2{margin:0;font-size:15px;font-weight:650;letter-spacing:-.015em}
+  .lead{margin:0 0 16px;color:var(--text-secondary);font-size:13.5px}
+
+  .accordion{
+    background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);
+    margin-bottom:12px;box-shadow:var(--shadow);overflow:hidden;
+  }
+  .accordion > summary{
+    list-style:none;cursor:pointer;padding:15px 20px;
+    display:flex;align-items:center;justify-content:space-between;gap:12px;
+    user-select:none;transition:background .15s;
+  }
+  .accordion > summary:hover{background:var(--subtle)}
+  .accordion > summary::-webkit-details-marker{display:none}
+  .summary-left{display:flex;flex-direction:column;gap:1px;min-width:0}
+  .summary-title{font-size:14px;font-weight:600;letter-spacing:-.01em;color:var(--text)}
+  .summary-desc{font-size:12.5px;color:var(--muted)}
+  .summary-right{display:flex;align-items:center;gap:8px;flex-shrink:0}
+  .chevron{
+    width:16px;height:16px;color:var(--muted);transition:transform .2s ease;flex-shrink:0;
+  }
+  .accordion[open] > summary .chevron{transform:rotate(180deg)}
+  .accordion[open] > summary{border-bottom:1px solid var(--line)}
+  .accordion-body{padding:16px 20px 18px}
+
+  /* Segmented Control */
+  .segmented{
+    display:grid;grid-template-columns:repeat(3,1fr);gap:4px;
+    background:var(--subtle);border:1px solid var(--line);
+    border-radius:10px;padding:3px;margin-bottom:10px;
+  }
   .pill{
-    flex:1;min-width:96px;padding:8px 10px;border-radius:10px;border:1px solid var(--line);
-    background:var(--box);color:var(--muted);font-size:12.5px;font-weight:600;cursor:pointer;text-align:center
+    padding:7px 8px;border-radius:7px;border:1px solid transparent;
+    background:transparent;color:var(--text-secondary);
+    font:500 12.5px/1.2 inherit;cursor:pointer;text-align:center;
+    transition:all .15s ease;white-space:nowrap;
   }
-  .pill.active{background:rgba(124,151,255,.18);border-color:var(--accent);color:var(--text)}
-  .profile-summary{margin:0 0 10px;color:var(--muted);font-size:12.5px}
+  .pill:hover{color:var(--text)}
+  .pill.active{
+    background:var(--surface);border-color:var(--line);color:var(--text);
+    font-weight:600;box-shadow:0 1px 2px rgba(9,9,11,.06);
+  }
+  .profile-summary{margin:0 0 14px;color:var(--muted);font-size:12.5px;line-height:1.45}
+  .override-note{
+    margin:0 0 12px;padding:8px 10px;border-radius:8px;
+    background:var(--subtle);border:1px solid var(--line);
+    font-size:12px;color:var(--text-secondary);
+  }
+  .override-note code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--text)}
+
+  /* Code / Copy boxes */
   .copy-box{
-    display:flex;align-items:center;gap:10px;background:var(--box);
-    border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin-bottom:16px
+    display:flex;align-items:center;gap:10px;
+    background:var(--subtle);border:1px solid var(--line);
+    border-radius:10px;padding:9px 10px 9px 12px;
   }
   .copy-box-tight{margin-top:8px;margin-bottom:6px}
-  .copy-box-bottom{margin-top:12px;margin-bottom:0}
-  .copy-box code{flex:1;font:500 13.5px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;color:#eef1ff;overflow-x:auto;white-space:nowrap}
+  .copy-box-top{margin-top:14px}
+  .copy-box code{
+    flex:1;min-width:0;
+    font:500 12.5px/1.45 ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
+    color:var(--text);overflow-x:auto;white-space:nowrap;
+  }
   .copy-btn{
-    flex-shrink:0;background:transparent;border:1px solid var(--line);color:var(--text);
-    border-radius:8px;padding:6px 10px;font-size:12px;font-weight:600;cursor:pointer
+    flex-shrink:0;background:var(--surface);border:1px solid var(--line);
+    color:var(--text-secondary);border-radius:7px;padding:5px 10px;
+    font:500 12px/1 inherit;cursor:pointer;transition:all .15s ease;
   }
-  .copy-btn:hover{border-color:var(--accent)}
-  .client{margin:12px 0}.client strong{display:block;font-size:14px;margin-bottom:2px}
-  .client span{color:var(--muted);font-size:13.5px}
-  details.card{padding:0}
-  details.card summary{
-    list-style:none;cursor:pointer;padding:16px 20px;font-size:14px;color:#cbd1f7;
-    display:flex;align-items:center;justify-content:space-between;gap:12px
+  .copy-btn:hover{border-color:var(--line-strong);color:var(--text)}
+  .copy-btn.copied{color:var(--ok);border-color:var(--ok-line);background:var(--ok-bg)}
+
+  /* Expandable Guide Rows */
+  .guide-list{display:flex;flex-direction:column}
+  .guide-item{border-bottom:1px solid var(--line);padding:12px 0}
+  .guide-item:first-child{padding-top:2px}
+  .guide-item:last-child{border-bottom:none;padding-bottom:2px}
+  .guide-item strong{display:block;font-size:13.5px;font-weight:600;margin-bottom:2px}
+  .guide-item span{display:block;font-size:13px;color:var(--text-secondary)}
+  .guide-item code{
+    font:500 12px ui-monospace,SFMono-Regular,Menlo,monospace;
+    background:var(--subtle);border:1px solid var(--line);
+    border-radius:5px;padding:1px 5px;color:var(--text);
   }
-  details.card summary::-webkit-details-marker{display:none}
-  .drawer-body{padding:0 20px 20px;border-top:1px solid var(--line)}
-  .field{margin-top:12px}.field label{display:block;font-size:12.5px;color:var(--muted);margin-bottom:4px}
+  .guide-item .copy-box code{background:transparent;border:none;padding:0;font-size:12px}
+
+  /* Forms */
+  .field{margin-top:12px}
+  .field label{display:block;font-size:12.5px;font-weight:500;color:var(--text-secondary);margin-bottom:5px}
   .field input,.field select{
-    width:100%;padding:10px 12px;border-radius:9px;border:1px solid var(--line);
-    background:var(--box);color:var(--text);font-size:16px
+    width:100%;padding:9px 11px;border-radius:var(--radius-sm);
+    border:1px solid var(--line);background:var(--bg);color:var(--text);
+    font:14px/1.4 inherit;outline:none;transition:border-color .15s,box-shadow .15s;
   }
-  .primary-btn{
-    margin-top:12px;padding:11px 14px;border-radius:10px;border:none;
-    background:var(--accent);color:#0b1029;font-weight:700;font-size:14px;cursor:pointer;width:100%
+  .field input:focus,.field select:focus{
+    border-color:var(--text-secondary);
+    box-shadow:0 0 0 3px var(--subtle);
   }
-  .primary-btn:disabled{opacity:.65;cursor:not-allowed}
-  .key-reveal{margin-top:12px;padding:12px;border-radius:10px;background:rgba(74,222,128,.12);border:1px solid rgba(74,222,128,.35);font-size:13px;word-break:break-all}
+
+  /* Key reveal */
+  .key-reveal{
+    margin-top:12px;padding:12px;border-radius:var(--radius-sm);
+    background:var(--ok-bg);border:1px solid var(--ok-line);
+    color:var(--ok);font-size:12.5px;
+  }
+  .key-reveal strong{display:block;margin-bottom:6px;font-weight:600}
+  .reveal-row{display:flex;align-items:center;gap:8px}
+  .reveal-row code{
+    flex:1;min-width:0;word-break:break-all;color:var(--text);
+    font:500 12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;
+  }
+
+  /* Sessions */
+  .session-list{margin-top:4px}
   .session-item{
     display:flex;align-items:center;justify-content:space-between;gap:12px;
-    padding:12px 0;border-bottom:1px solid var(--line)
+    padding:12px 0;border-bottom:1px solid var(--line);
   }
   .session-item:last-child{border-bottom:none;padding-bottom:0}
   .session-meta{min-width:0}
-  .session-meta strong{display:block;font-size:14px}
-  .session-meta small{color:var(--muted);font-size:12px;display:block;word-break:break-word}
-  .badge{display:inline-block;font-size:11px;padding:2px 6px;border-radius:999px;background:rgba(124,151,255,.16);color:#c7d4ff;margin-left:6px}
-  .revoke-btn{flex-shrink:0;background:rgba(248,113,113,.14);color:#fecaca;border:1px solid rgba(248,113,113,.35);border-radius:8px;padding:6px 10px;font-size:12px;font-weight:600;cursor:pointer}
-  .revoke-btn:disabled{opacity:.6;cursor:not-allowed}
-  .caps{list-style:none;padding:0;margin:10px 0 0}
-  .caps li{display:flex;gap:10px;margin:10px 0;font-size:14px;color:#e6e9ff}
-  .check{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;flex-shrink:0;border-radius:50%;background:rgba(124,151,255,.28);color:#c8d5ff;font-size:12px;font-weight:700;margin-top:1px}
-  .spinner{display:inline-block;width:13px;height:13px;margin-right:7px;border:2px solid rgba(168,174,216,.3);border-top-color:var(--accent);border-radius:50%;animation:pcmSpin .8s linear infinite;vertical-align:-2px}
+  .session-title{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+  .session-title strong{font-size:13.5px;font-weight:600}
+  .session-meta small{display:block;margin-top:2px;font-size:12px;color:var(--muted);word-break:break-word}
+  .badge{
+    display:inline-flex;align-items:center;font-size:11px;font-weight:500;
+    padding:2px 7px;border-radius:999px;line-height:1.3;
+    background:var(--subtle);color:var(--text-secondary);border:1px solid var(--line);
+  }
+  .count-badge{
+    display:inline-flex;align-items:center;justify-content:center;
+    min-width:20px;height:20px;padding:0 6px;border-radius:999px;
+    font-size:11px;font-weight:600;background:var(--subtle);
+    color:var(--text-secondary);border:1px solid var(--line);
+  }
+  .revoke-btn{
+    flex-shrink:0;background:transparent;color:var(--danger);
+    border:1px solid var(--danger-line);border-radius:7px;
+    padding:5px 10px;font:500 12px/1 inherit;cursor:pointer;
+    transition:background .15s;
+  }
+  .revoke-btn:hover{background:var(--danger-bg)}
+  .revoke-btn:disabled{opacity:.55;cursor:not-allowed}
+
+  /* Capabilities */
+  .caps{list-style:none;padding:0;margin:0}
+  .caps li{display:flex;gap:10px;padding:7px 0;font-size:13px;color:var(--text-secondary)}
+  .check{
+    display:inline-flex;align-items:center;justify-content:center;
+    width:17px;height:17px;flex-shrink:0;border-radius:50%;
+    background:var(--subtle);border:1px solid var(--line);
+    color:var(--text);font-size:10.5px;font-weight:700;margin-top:2px;
+  }
+
+  /* Misc */
+  .empty-state{color:var(--muted);font-size:13px;margin-top:6px}
+  .note{margin:0;color:var(--muted);font-size:12.5px;line-height:1.5}
+  .note-spaced{margin-top:12px;padding-top:12px;border-top:1px solid var(--line)}
+  .note code{font:500 12px ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--text)}
+  .alert{margin-top:10px;padding:9px 11px;border-radius:var(--radius-sm);font-size:12.5px}
+  .alert-error{color:var(--danger);background:var(--danger-bg);border:1px solid var(--danger-line)}
+  .err{color:var(--danger);font-size:12.5px;margin-top:8px}
+  .spinner{
+    display:inline-block;width:12px;height:12px;margin-right:7px;
+    border:1.8px solid var(--line-strong);border-top-color:var(--text);
+    border-radius:50%;animation:pcmSpin .75s linear infinite;vertical-align:-2px;
+  }
   @keyframes pcmSpin{to{transform:rotate(360deg)}}
-  .note{margin-top:12px;color:var(--muted);font-size:12.5px}
-  .muted{color:var(--muted);font-size:13.5px}
-  .err{color:#fecaca;font-size:13px;margin-top:8px}
-  .modal-lead{margin:4px 0 12px}
-  .modal-cancel{width:100%;margin-top:8px}
   .hidden{display:none !important}
-  .modal-bg{position:fixed;inset:0;z-index:100;background:rgba(6,8,24,.78);display:flex;align-items:center;justify-content:center;padding:16px}
-  .modal{width:100%;max-width:380px;max-height:calc(100vh - 32px);overflow-y:auto;background:#191d46;border:1px solid var(--line);border-radius:16px;padding:20px;pointer-events:auto}
+
+  footer{
+    margin-top:24px;padding-top:16px;border-top:1px solid var(--line);
+    display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;
+    font-size:12px;color:var(--muted);
+  }
+  footer code{font:500 11.5px ui-monospace,SFMono-Regular,Menlo,monospace}
+
+  /* Modal */
+  .modal-bg{
+    position:fixed;inset:0;z-index:100;background:var(--overlay);
+    backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;padding:16px;
+  }
+  .modal{
+    width:100%;max-width:380px;max-height:calc(100vh - 32px);overflow-y:auto;
+    background:var(--surface);border:1px solid var(--line);border-radius:var(--radius);
+    padding:22px;box-shadow:var(--modal-shadow);
+  }
+  .modal-lead{margin:4px 0 8px;color:var(--text-secondary);font-size:13px}
+  .modal-cancel{width:100%;margin-top:8px}
+
+  @media (max-width:480px){
+    body{padding:16px 12px 48px}
+    .panel,.accordion-body{padding:16px}
+    .accordion > summary{padding:14px 16px}
+    .segmented{grid-template-columns:1fr}
+    .status-pill{display:none}
+  }
 </style>
 <script src="/connect.js" defer></script>
 </head>
@@ -656,19 +892,26 @@ export function renderConnectPortalHtml(config: PcmConfig): string {
 >
   <header>
     <div class="brand">
-      <div>MCP<small>Zodi0 PCM</small></div>
+      <div class="mark" aria-hidden="true">Z0</div>
+      <div class="brand-text">
+        <span class="brand-title">Zodi0 PCM</span>
+        <span class="brand-sub">Persistent Context MCP Server</span>
+      </div>
     </div>
-    <button id="authToggleBtn" class="auth-btn" type="button">Sign in</button>
+    <div class="header-actions">
+      <span class="status-pill"><span class="status-dot" aria-hidden="true"></span>Ready</span>
+      <button id="authToggleBtn" class="btn-secondary" type="button">Sign in</button>
+    </div>
   </header>
 
-  <section class="card">
-    <h2>Connect</h2>
-    <p class="lead">Add this server URL in your app, then sign in here when it asks. No key to copy.</p>
+  <section class="panel">
+    <h2>Connect your client</h2>
+    <p class="lead">Select a tool profile, copy the endpoint URL, and sign in with OAuth 2.1 when prompted.</p>
 
-    <div class="profile-row" role="group" aria-label="Tool budget profile">
-      <button type="button" class="pill ${defaultProfile === 'core' ? 'active' : ''}" data-profile="core">Core · ${coreCount} tools</button>
-      <button type="button" class="pill ${defaultProfile === 'standard' ? 'active' : ''}" data-profile="standard">Standard · ${standardCount} tools</button>
-      <button type="button" class="pill ${defaultProfile === 'full' ? 'active' : ''}" data-profile="full">Full · ${fullCount} tools</button>
+    <div class="segmented" role="group" aria-label="Tool budget profile">
+      <button type="button" class="pill ${defaultProfile === 'core' ? 'active' : ''}" data-profile="core" aria-pressed="${defaultProfile === 'core' ? 'true' : 'false'}">Core · ${coreCount} tools</button>
+      <button type="button" class="pill ${defaultProfile === 'standard' ? 'active' : ''}" data-profile="standard" aria-pressed="${defaultProfile === 'standard' ? 'true' : 'false'}">Standard · ${standardCount} tools</button>
+      <button type="button" class="pill ${defaultProfile === 'full' ? 'active' : ''}" data-profile="full" aria-pressed="${defaultProfile === 'full' ? 'true' : 'false'}">Full · ${fullCount} tools</button>
     </div>
     <p id="profileSummary" class="profile-summary">${escapeHtml(initialSummary)}</p>
     ${overridesBanner}
@@ -677,45 +920,61 @@ export function renderConnectPortalHtml(config: PcmConfig): string {
       <code id="mcpUrl">${escapeHtml(initialUrl)}</code>
       <button class="copy-btn" type="button" data-copy="mcpUrl">Copy</button>
     </div>
-
-    <div class="client">
-      <strong>Claude (claude.ai and Claude Desktop)</strong>
-      <span>Settings, Connectors, Add custom connector: paste the URL, then Connect.</span>
-    </div>
-    <div class="client">
-      <strong>ChatGPT</strong>
-      <span>Settings, Connectors, Create (developer mode on): paste the URL, then sign in when asked.</span>
-    </div>
-    <div class="client">
-      <strong>Grok</strong>
-      <span>Add a custom connector with the URL, then sign in when asked.</span>
-    </div>
-    <div class="client">
-      <strong>Google Gemini &amp; Antigravity</strong>
-      <span>Connect as a custom MCP server with the URL above, then sign in when asked.</span>
-    </div>
-    <div class="client">
-      <strong>Other apps</strong>
-      <span>Any MCP client supporting OAuth 2.1 + PKCE can connect the same way. Unrecognized callback hosts show a warning banner on the sign-in screen.</span>
-    </div>
-    <div class="client">
-      <strong>Claude Code</strong>
-      <div class="copy-box copy-box-tight">
-        <code id="claudeCmd">claude mcp add --transport http zodi0-pcm ${escapeHtml(initialUrl)}</code>
-        <button class="copy-btn" type="button" data-copy="claudeCmd">Copy</button>
-      </div>
-      <span>Then type <code>/mcp</code> in Claude Code to sign in.</span>
-    </div>
   </section>
 
-  <details class="card">
+  <details class="accordion">
     <summary>
-      <span>Need a key instead? For Cursor, Windsurf, VS Code, scripts, and any client without sign-in</span>
-      <span aria-hidden="true">&#9662;</span>
+      <span class="summary-left">
+        <span class="summary-title">Client setup guides</span>
+        <span class="summary-desc">Claude, ChatGPT, Grok, Gemini, Antigravity &amp; Claude Code</span>
+      </span>
+      <svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
     </summary>
-    <div class="drawer-body">
-      <p class="note">Sign in above to create a scoped Bearer API key (<code>pcm_live_...</code>). Keys are hashed with SHA-256 and shown once.</p>
-      <div id="apiKeySignedOut" class="muted">Sign in to manage API keys. <button type="button" class="link-btn" data-open-login="true">Sign in</button></div>
+    <div class="accordion-body">
+      <div class="guide-list">
+        <div class="guide-item">
+          <strong>Claude (claude.ai &amp; Claude Desktop)</strong>
+          <span>Settings → Connectors → Add custom connector. Paste the URL above, then click Connect.</span>
+        </div>
+        <div class="guide-item">
+          <strong>ChatGPT</strong>
+          <span>Settings → Connectors → Create (Developer Mode enabled). Paste the URL, then authorize.</span>
+        </div>
+        <div class="guide-item">
+          <strong>Grok</strong>
+          <span>Add a custom MCP connector with the URL above, then sign in when asked.</span>
+        </div>
+        <div class="guide-item">
+          <strong>Google Gemini &amp; Antigravity</strong>
+          <span>Connect as a custom MCP server with the URL above, then authorize via OAuth.</span>
+        </div>
+        <div class="guide-item">
+          <strong>Claude Code</strong>
+          <div class="copy-box copy-box-tight">
+            <code id="claudeCmd">claude mcp add --transport http zodi0-pcm ${escapeHtml(initialUrl)}</code>
+            <button class="copy-btn" type="button" data-copy="claudeCmd">Copy</button>
+          </div>
+          <span>Run <code>/mcp</code> inside Claude Code to sign in.</span>
+        </div>
+        <div class="guide-item">
+          <strong>Other OAuth 2.1 clients</strong>
+          <span>Any MCP client supporting OAuth 2.1 + PKCE (<code>S256</code>) works with the same URL. Unrecognized callback hosts show a warning banner on the consent screen.</span>
+        </div>
+      </div>
+    </div>
+  </details>
+
+  <details class="accordion">
+    <summary>
+      <span class="summary-left">
+        <span class="summary-title">Need a key instead?</span>
+        <span class="summary-desc">Scoped API keys for Cursor, Windsurf, VS Code, scripts &amp; CI</span>
+      </span>
+      <svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+    </summary>
+    <div class="accordion-body">
+      <p class="note">Create a scoped Bearer API key (<code>pcm_live_...</code>). Keys are stored as SHA-256 hashes and shown once.</p>
+      <div id="apiKeySignedOut" class="empty-state" style="margin-top:10px">Sign in to manage API keys. <button type="button" class="link-btn" data-open-login="true">Sign in</button></div>
       <form id="apiKeyForm" class="hidden">
         <div class="field">
           <label for="keyLabel">Key label</label>
@@ -728,39 +987,55 @@ export function renderConnectPortalHtml(config: PcmConfig): string {
             <option value="pcm:read">Read only</option>
           </select>
         </div>
-        <button class="primary-btn" type="submit">Generate API Key</button>
+        <button class="btn-primary" type="submit">Generate API Key</button>
       </form>
       <div id="apiKeyErr" class="err hidden"></div>
       <div id="apiKeyReveal" class="key-reveal hidden"></div>
-      <div class="copy-box copy-box-bottom">
+      <div class="copy-box copy-box-top">
         <code id="curlSnippet">curl -X POST ${escapeHtml(initialUrl)} -H "Authorization: Bearer pcm_live_YOUR_KEY" -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'</code>
         <button class="copy-btn" type="button" data-copy="curlSnippet">Copy</button>
       </div>
     </div>
   </details>
 
-  <section class="card">
-    <h2>Connected now</h2>
-    <div id="connectedList" class="muted">Sign in to inspect and revoke connected clients, API keys, and active MCP sessions. <button type="button" class="link-btn" data-open-login="true">Sign in</button></div>
+  <section class="panel">
+    <div class="panel-header">
+      <h2>Connected now</h2>
+      <span id="sessionCountBadge" class="count-badge hidden">0</span>
+    </div>
+    <div id="connectedList" class="empty-state">Sign in to inspect and revoke connected clients, API keys, and active MCP sessions. <button type="button" class="link-btn" data-open-login="true">Sign in</button></div>
     <div id="connectedErr" class="err hidden"></div>
   </section>
 
-  <section class="card">
-    <h2>What a connected agent can do</h2>
-    <ul class="caps">${capsHtml}</ul>
-    <p class="note">Persistent state survives conversations, model swaps, and Railway sleep/wake cycles via SQLite WAL with optimistic version locking and atomic operational receipts.</p>
-  </section>
+  <details class="accordion">
+    <summary>
+      <span class="summary-left">
+        <span class="summary-title">Agent capabilities &amp; security</span>
+        <span class="summary-desc">Permissions, durability, and tenant isolation guarantees</span>
+      </span>
+      <svg class="chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9"></polyline></svg>
+    </summary>
+    <div class="accordion-body">
+      <ul class="caps">${capsHtml}</ul>
+      <p class="note note-spaced">State persists across conversations, model swaps, and serverless sleep/wake cycles using SQLite WAL with optimistic version locking and atomic operational receipts.</p>
+    </div>
+  </details>
+
+  <footer>
+    <span>Zodi0 PCM · v3.0.0</span>
+    <span><code>OAuth 2.1</code> · <code>PKCE S256</code> · <code>Streamable HTTP</code></span>
+  </footer>
 </div>
 
 <div id="loginModal" class="modal-bg hidden" role="dialog" aria-modal="true" aria-labelledby="loginTitle">
   <form id="loginForm" class="modal" novalidate>
     <h2 id="loginTitle">Sign in to Zodi0 PCM</h2>
-    <p class="muted modal-lead">Use your PCM admin credentials to manage API keys and connected sessions.</p>
+    <p class="modal-lead">Use your PCM admin credentials to manage API keys and connected sessions.</p>
     <div class="field"><label for="loginEmail">Email</label><input id="loginEmail" name="email" type="email" required autocomplete="username" autocapitalize="none" spellcheck="false" /></div>
     <div class="field"><label for="loginPassword">Password</label><input id="loginPassword" name="password" type="password" required autocomplete="current-password" /></div>
     <div id="loginErr" class="err hidden"></div>
-    <button id="loginSubmitBtn" class="primary-btn" type="submit">Sign in</button>
-    <button id="loginCancel" class="auth-btn modal-cancel" type="button">Cancel</button>
+    <button id="loginSubmitBtn" class="btn-primary" type="submit">Sign in</button>
+    <button id="loginCancel" class="btn-secondary modal-cancel" type="button">Cancel</button>
   </form>
 </div>
 </body>

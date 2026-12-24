@@ -69,26 +69,105 @@ export function renderConsentPage(params: {
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>Authorize ${escapeHtml(params.clientName)} — Zodi0 PCM</title>
 <style>
-  :root{--bg:#0d102b;--card:#1a1e44;--line:#2d346b;--text:#f2f4ff;--muted:#a4abd6;--accent:#6b8cff;--ok:#4ade80;--warn:#fbbf24;--err:#f87171}
-  *{box-sizing:border-box}body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;background:radial-gradient(circle at top,#1d2356,var(--bg));color:var(--text);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
-  .card{width:100%;max-width:440px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:24px;box-shadow:0 20px 60px rgba(0,0,0,.45)}
-  h1{margin:0 0 6px;font-size:20px}p.sub{margin:0 0 16px;color:var(--muted);font-size:14px}
-  .warn{background:rgba(251,191,36,.12);border:1px solid rgba(251,191,36,.4);color:#fde68a;border-radius:10px;padding:12px;margin-bottom:14px;font-size:13px}
-  .err{background:rgba(248,113,113,.14);border:1px solid rgba(248,113,113,.4);color:#fecaca;border-radius:10px;padding:10px 12px;margin-bottom:14px;font-size:13px}
-  ul{list-style:none;padding:0;margin:0 0 18px}li{display:flex;gap:10px;margin:8px 0;font-size:13.5px;color:var(--text)}
-  .check{color:var(--accent);font-weight:700}
-  label{display:block;font-size:13px;color:var(--muted);margin-bottom:12px}
-  input[type=email],input[type=password]{width:100%;margin-top:5px;padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:#101433;color:var(--text);font-size:15px}
-  .hint{font-size:13px;color:var(--muted);margin:0 0 14px}
-  .btns{display:flex;gap:10px;margin-top:16px}
-  button{flex:1;padding:11px 14px;border-radius:10px;border:none;font-weight:600;font-size:14px;cursor:pointer}
-  button.allow{background:var(--accent);color:#0b1029}
-  button.deny{background:transparent;border:1px solid var(--line);color:var(--muted)}
-  .scopes{font-size:12px;color:var(--muted);margin-top:14px;word-break:break-word}
+  :root{
+    color-scheme:light dark;
+    --bg:#fafafa;--surface:#ffffff;--subtle:#f4f4f5;
+    --line:#e4e4e7;--line-strong:#d4d4d8;
+    --text:#09090b;--text-secondary:#52525b;--muted:#71717a;
+    --primary:#18181b;--primary-ink:#fafafa;--primary-hover:#27272a;
+    --warn:#b45309;--warn-bg:#fffbeb;--warn-line:#fde68a;
+    --danger:#dc2626;--danger-bg:#fef2f2;--danger-line:#fecaca;
+    --shadow:0 1px 2px rgba(9,9,11,.04),0 8px 28px rgba(9,9,11,.05);
+    --radius:14px;--radius-sm:9px;
+  }
+  @media (prefers-color-scheme: dark){
+    :root{
+      --bg:#09090b;--surface:#111113;--subtle:#18181b;
+      --line:#27272a;--line-strong:#3f3f46;
+      --text:#fafafa;--text-secondary:#a1a1aa;--muted:#71717a;
+      --primary:#fafafa;--primary-ink:#09090b;--primary-hover:#e4e4e7;
+      --warn:#fbbf24;--warn-bg:rgba(245,158,11,.1);--warn-line:rgba(251,191,36,.3);
+      --danger:#f87171;--danger-bg:rgba(239,68,68,.1);--danger-line:rgba(248,113,113,.3);
+      --shadow:0 1px 2px rgba(0,0,0,.35),0 16px 40px rgba(0,0,0,.45);
+    }
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+    padding:20px 16px;background:var(--bg);color:var(--text);
+    font:14.5px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Inter,Helvetica,Arial,sans-serif;
+    -webkit-font-smoothing:antialiased;
+  }
+  .card{
+    width:100%;max-width:420px;background:var(--surface);
+    border:1px solid var(--line);border-radius:var(--radius);
+    padding:24px;box-shadow:var(--shadow);
+  }
+  .brand{display:flex;align-items:center;gap:9px;margin-bottom:18px}
+  .mark{
+    width:26px;height:26px;border-radius:7px;flex-shrink:0;
+    background:var(--primary);color:var(--primary-ink);
+    display:flex;align-items:center;justify-content:center;
+    font-weight:700;font-size:11.5px;letter-spacing:-.04em;
+  }
+  .brand span{font-size:13px;font-weight:600;color:var(--text-secondary)}
+  h1{margin:0 0 4px;font-size:19px;font-weight:650;letter-spacing:-.02em}
+  p.sub{margin:0 0 16px;color:var(--text-secondary);font-size:13.5px}
+  .warn{
+    background:var(--warn-bg);border:1px solid var(--warn-line);color:var(--warn);
+    border-radius:var(--radius-sm);padding:10px 12px;margin-bottom:14px;font-size:12.5px;
+  }
+  .warn code{font:500 12px ui-monospace,SFMono-Regular,Menlo,monospace}
+  .err{
+    background:var(--danger-bg);border:1px solid var(--danger-line);color:var(--danger);
+    border-radius:var(--radius-sm);padding:10px 12px;margin-bottom:14px;font-size:12.5px;
+  }
+  ul{
+    list-style:none;padding:10px 12px;margin:0 0 16px;
+    background:var(--subtle);border:1px solid var(--line);border-radius:10px;
+  }
+  li{display:flex;gap:9px;margin:6px 0;font-size:13px;color:var(--text-secondary)}
+  .check{color:var(--text);font-weight:700;flex-shrink:0}
+  label{display:block;font-size:12.5px;font-weight:500;color:var(--text-secondary);margin-bottom:11px}
+  input[type=email],input[type=password]{
+    width:100%;margin-top:5px;padding:9px 11px;border-radius:var(--radius-sm);
+    border:1px solid var(--line);background:var(--bg);color:var(--text);
+    font:14px/1.4 inherit;outline:none;transition:border-color .15s,box-shadow .15s;
+  }
+  input[type=email]:focus,input[type=password]:focus{
+    border-color:var(--text-secondary);box-shadow:0 0 0 3px var(--subtle);
+  }
+  .hint{
+    font-size:13px;color:var(--text-secondary);margin:0 0 14px;
+    padding:9px 11px;background:var(--subtle);border:1px solid var(--line);border-radius:var(--radius-sm);
+  }
+  .btns{display:flex;gap:9px;margin-top:16px}
+  button{
+    flex:1;padding:10px 14px;border-radius:var(--radius-sm);
+    font:600 13.5px/1.2 inherit;cursor:pointer;transition:background .15s,border-color .15s;
+  }
+  button.allow{background:var(--primary);color:var(--primary-ink);border:none}
+  button.allow:hover{background:var(--primary-hover)}
+  button.deny{background:var(--surface);border:1px solid var(--line);color:var(--text-secondary)}
+  button.deny:hover{background:var(--subtle);border-color:var(--line-strong);color:var(--text)}
+  details.scopes{
+    margin-top:16px;padding-top:12px;border-top:1px solid var(--line);
+    font-size:12px;color:var(--muted);
+  }
+  details.scopes summary{cursor:pointer;user-select:none;font-weight:500}
+  details.scopes code{
+    display:block;margin-top:6px;padding:7px 9px;border-radius:7px;
+    background:var(--subtle);border:1px solid var(--line);color:var(--text-secondary);
+    font:500 11.5px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;word-break:break-word;
+  }
 </style>
 </head>
 <body>
   <main class="card">
+    <div class="brand">
+      <div class="mark" aria-hidden="true">Z0</div>
+      <span>Zodi0 PCM</span>
+    </div>
     <h1>Connect ${escapeHtml(params.clientName)}</h1>
     <p class="sub">Sign in and approve access to your Zodi0 PCM workspace.</p>
     ${unrecognizedWarning}
@@ -109,7 +188,10 @@ export function renderConsentPage(params: {
         <button class="allow" type="submit" name="decision" value="approve">Authorize</button>
       </div>
     </form>
-    <div class="scopes">Requested scopes: <code>${escapeHtml(params.scopes.join(' '))}</code></div>
+    <details class="scopes">
+      <summary>Requested scopes</summary>
+      <code>${escapeHtml(params.scopes.join(' '))}</code>
+    </details>
   </main>
 </body>
 </html>`;
