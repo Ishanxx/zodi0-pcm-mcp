@@ -21,7 +21,7 @@ test('MCP stdio client handshakes, exposes 32 tools, persists across restart, an
     ...(process.env as Record<string, string>),
     PCM_TRANSPORT: 'stdio',
     PCM_DATA_DIR: path.join(tempRoot, 'data'),
-    PCM_NAMESPACE: 'prod_zyro_ns',
+    PCM_NAMESPACE: 'prod_zodi0_ns',
     PCM_ARTIFACT_ROOT: path.join(tempRoot, 'artifacts'),
     PCM_EXPORT_DIR: path.join(tempRoot, 'exports'),
     PCM_LOG_LEVEL: 'info',
@@ -40,7 +40,7 @@ test('MCP stdio client handshakes, exposes 32 tools, persists across restart, an
 
     const health = parseToolResult(await c1.callTool({ name: 'pcm_health', arguments: {} }));
     assert.equal(health.ok, true);
-    assert.equal(health.data.namespace, 'prod_zyro_ns');
+    assert.equal(health.data.namespace, 'prod_zodi0_ns');
     assert.equal(health.data.schema.current_version, 4);
 
     const proj = parseToolResult(await c1.callTool({ name: 'pcm_project_create', arguments: SYNTHETIC_FIXTURES.projectAlpha }));

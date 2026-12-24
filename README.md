@@ -126,7 +126,7 @@ Example: `PCM_TOOL_PROFILE=core` + `PCM_EXTRA_TOOLS=pcm_project_create,pcm_memor
 No local CLI required—everything works directly from your mobile or desktop browser:
 
 1. Push this repository to GitHub (the included [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs install, `tsc --noEmit`, `npm run build`, `npm test`, and Docker build on every push).
-2. Open [railway.app](https://railway.app) → **New Project → Deploy from GitHub repo** → pick your fork (e.g. `Ishanxx/zyrog2i-pcm-deployment-mcp`). Railway automatically detects [`railway.json`](railway.json) and [`Dockerfile`](Dockerfile) (with `sleepApplication: true`, `healthcheckPath: "/healthz"`, and single-replica SQLite safety).
+2. Open [railway.app](https://railway.app) → **New Project → Deploy from GitHub repo** → pick `Ishanxx/zodi0-pcm-mcp`. Railway automatically detects [`railway.json`](railway.json) and [`Dockerfile`](Dockerfile) (with `sleepApplication: true`, `healthcheckPath: "/healthz"`, and single-replica SQLite safety).
 3. In your Railway service → **Volumes** → **Add Volume** → Mount Path: **`/data`**.
 4. In **Settings → Networking** → click **Generate Domain** (copy your `https://....up.railway.app` URL).
 5. In **Variables**, add:

@@ -123,7 +123,7 @@ export const SYNTHETIC_FIXTURES = {
     status: 'draft' as const,
     priority: 'high' as const,
     current_stage: 'specification_confirmed',
-    assignments: [{ worker_id: 'zyro-worker-01', role: 'backend-implementer' }],
+    assignments: [{ worker_id: 'zodi0-worker-01', role: 'backend-implementer' }],
     dependency_refs: ['dep_schema_v1'],
     open_questions: [{ id: 'oq_backup', question: 'Use online backup API?', resolved: false }],
     blockers: [{ id: 'blk_audit', description: 'Awaiting security review', resolved: false }],
